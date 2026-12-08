@@ -10,9 +10,8 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.task import Future
-from rm_ros_interfaces.msg import Jointpos, Stop
 from sensor_msgs.msg import CompressedImage, JointState
-from std_msgs.msg import Bool, Float32, Header
+from std_msgs.msg import Bool, Empty, Float32, Header
 from std_srvs.srv import SetBool, Trigger
 
 from lerobot_infer.config import JOINT_NAMES
@@ -38,26 +37,25 @@ class FakeWorker:
 
 class RosGraph:
     def __init__(self, control):
+        driver_messages = pytest.importorskip("rm_ros_interfaces.msg") if control else None
         self.control = control
         self.executor = SingleThreadedExecutor()
         self.robot = Node("simulated_robot")
         self.executor.add_node(self.robot)
         self.joints = self.robot.create_publisher(JointState, "/joint_states", 10)
         self.image = self.robot.create_publisher(CompressedImage, "/usb_camera/image_raw/compressed", 10)
-        self.ack = self.robot.create_publisher(Bool, "/rm_driver/emergency_stop_result", 10)
-        self.commands, self.predictions, self.gripper, self.emergency = [], [], [], []
+        self.ack = self.robot.create_publisher(Bool, "/rm_driver/move_stop_result", 10)
+        self.commands, self.predictions, self.gripper, self.move_stops = [], [], [], []
         self.saved = [0.0] * 7
         self.positions = [0.01 * i for i in range(7)]
         self.home_calls = 0
         self.home_completion = None
         self.feedback = True
-        for cls, topic, output in (
-            (JointState, "/lerobot_infer/predicted_joint_states", self.predictions),
-            (Jointpos, "/rm_driver/movej_canfd_cmd", self.commands),
-            (Float32, "/motion_control/gripper_command", self.gripper),
-            (Stop, "/rm_driver/emergency_stop_cmd", self.emergency),
-        ):
-            self.robot.create_subscription(cls, topic, output.append, 10)
+        self.robot.create_subscription(JointState, "/lerobot_infer/predicted_joint_states", self.predictions.append, 10)
+        self.robot.create_subscription(Float32, "/motion_control/gripper_command", self.gripper.append, 10)
+        if driver_messages is not None:
+            self.robot.create_subscription(driver_messages.Movej, "/rm_driver/movej_cmd", self.commands.append, 10)
+            self.robot.create_subscription(Empty, "/rm_driver/move_stop_cmd", self.move_stops.append, 10)
         self.robot.create_service(Trigger, "/robot_control/set_initial_pose", self.save)
         self.home_group = ReentrantCallbackGroup()
         self.robot.create_service(Trigger, "/robot_control/return_home", self.home, callback_group=self.home_group)
@@ -71,7 +69,9 @@ class RosGraph:
         self.wait(lambda: all(client.service_is_ready() for client in self.clients.values()))
         self.wait(lambda: self.gateway.ready and self.gateway._observation(time.monotonic()) is not None)
         if control:
-            self.wait(lambda: self.gateway.arm.get_subscription_count() and self.ack.get_subscription_count())
+            self.wait(lambda: self.gateway.arm.get_subscription_count()
+                      and self.gateway.move_stop.get_subscription_count()
+                      and self.ack.get_subscription_count())
 
     def create_gateway(self):
         node = InferNode(
@@ -148,17 +148,19 @@ def test_actuation_and_home(graph):
     assert graph.gateway.worker.requests[0]["positions"] == graph.positions
     graph.gateway.worker.reply([0.5] * 7)
     graph.wait(lambda: graph.commands and graph.predictions)
+    assert graph.robot.count_publishers("/rm_driver/movej_canfd_cmd") == 0
     assert graph.predictions[0].name == list(JOINT_NAMES)
     assert list(graph.predictions[0].position) == [0.5] * 7
     first = graph.commands[0]
-    assert first.dof == 7 and not first.follow and first.expand == 0
+    assert first.dof == 7 and len(first.joint) == 7
+    assert first.speed == 25 and not first.block and first.trajectory_connect == 0
     assert first.joint[0] == pytest.approx(3.14 * 0.25 / 30)
     assert graph.result(graph.call("set_gripper_open", True)).success
     graph.wait(lambda: graph.gripper and graph.gripper[-1].data == 1.0)
     assert graph.result(graph.call("set_gripper_open", False)).success
     graph.wait(lambda: graph.gripper[-1].data == 0.0)
     graph.wait(lambda: len(graph.gateway.worker.requests) == 2)
-    assert graph.result(graph.call("return_home")).message == "Initial pose reached"
+    assert graph.result(graph.call("return_home")).success
     count = len(graph.commands)
     graph.gateway.worker.reply([0.2] * 7)
     graph.wait(lambda: graph.gateway.pending is None)
@@ -181,40 +183,43 @@ def test_stop_and_emergency_acknowledgement(graph):
     assert graph.result(graph.call("stop_inference")).success
     graph.gateway.worker.reply([0.2] * 7)
     graph.wait(lambda: graph.gateway.pending is None)
-    assert not (graph.commands or graph.emergency or graph.predictions)
+    assert not (graph.commands or graph.move_stops or graph.predictions)
 
     assert graph.result(graph.call("start_inference")).success
     graph.wait(lambda: graph.gateway.pending is not None)
     stop = graph.call("emergency_stop")
-    graph.wait(lambda: len(graph.emergency) == 1)
-    assert graph.emergency[0].state and not stop.done()
+    graph.wait(lambda: len(graph.move_stops) == 1)
+    assert not stop.done()
+    assert not graph.result(graph.call("clear_emergency_stop")).success
     graph.gateway.worker.reply([0.2] * 7)
     graph.ack.publish(Bool(data=True))
     assert graph.result(stop).success
     assert not graph.result(graph.call("start_inference")).success
     assert not graph.result(graph.call("set_gripper_open", True)).success
     assert not graph.result(graph.call("return_home")).success
-    clear = graph.call("clear_emergency_stop")
-    graph.wait(lambda: len(graph.emergency) == 2)
-    assert not graph.emergency[1].state and not clear.done()
-    graph.ack.publish(Bool(data=True))
-    assert graph.result(clear).success
+    assert graph.result(graph.call("clear_emergency_stop")).success
     assert not (graph.commands or graph.predictions or graph.gateway.running)
+    assert len(graph.move_stops) == 1
+    assert graph.robot.count_publishers("/rm_driver/emergency_stop_cmd") == 0
+    graph.wait(lambda: graph.gateway.pending is None)
+    assert graph.result(graph.call("start_inference")).success
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
 def test_stop_rejection_and_timeout(graph):
     stop = graph.call("emergency_stop")
-    graph.wait(lambda: len(graph.emergency) == 1)
+    graph.wait(lambda: len(graph.move_stops) == 1)
     graph.ack.publish(Bool(data=False))
     assert not graph.result(stop).success
     assert not graph.result(graph.call("clear_emergency_stop")).success
     assert not graph.result(graph.call("emergency_stop")).success
-    graph.wait(lambda: len(graph.emergency) == 2)
+    graph.wait(lambda: len(graph.move_stops) == 2)
     graph.ack.publish(Bool(data=True))  # Late, untagged reply.
     assert not graph.result(graph.call("clear_emergency_stop")).success
     assert not graph.result(graph.call("start_inference")).success
     assert graph.gateway.estopped
+    assert not graph.result(graph.call("emergency_stop")).success
+    graph.wait(lambda: len(graph.move_stops) == 3)
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
@@ -226,18 +231,14 @@ def test_emergency_stop_preempts_running_home(graph):
     assert not graph.result(graph.call("start_inference")).success
     assert not graph.result(graph.call("set_gripper_open", True)).success
     stop = graph.call("emergency_stop")
-    graph.wait(lambda: graph.emergency)
-    assert graph.emergency[-1].state
+    graph.wait(lambda: graph.move_stops)
     assert not graph.result(home).success
     graph.ack.publish(Bool(data=True))
     assert graph.result(stop).success
     assert not graph.result(graph.call("clear_emergency_stop")).success
     graph.home_completion.set_result(False)
     graph.wait(lambda: graph.gateway.pose_request is None)
-    clear = graph.call("clear_emergency_stop")
-    graph.wait(lambda: len(graph.emergency) == 2)
-    graph.ack.publish(Bool(data=True))
-    assert graph.result(clear).success
+    assert graph.result(graph.call("clear_emergency_stop")).success
     assert not graph.commands and not graph.gateway.running
 
 
@@ -252,9 +253,9 @@ def test_prediction_only(graph):
     assert not graph.result(graph.call("return_home")).success
     assert not graph.result(graph.call("set_initial_pose")).success
     assert graph.result(graph.call("clear_emergency_stop")).success
-    assert not (graph.commands or graph.gripper or graph.emergency)
-    assert graph.robot.count_publishers("/rm_driver/emergency_stop_cmd") == 0
-    assert graph.robot.count_publishers("/rm_driver/movej_canfd_cmd") == 0
+    assert not (graph.commands or graph.gripper or graph.move_stops)
+    assert graph.robot.count_publishers("/rm_driver/move_stop_cmd") == 0
+    assert graph.robot.count_publishers("/rm_driver/movej_cmd") == 0
     assert graph.robot.count_publishers("/motion_control/gripper_command") == 0
 
 

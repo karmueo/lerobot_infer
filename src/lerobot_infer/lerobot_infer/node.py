@@ -14,9 +14,8 @@ from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.task import Future
-from rm_ros_interfaces.msg import Jointpos, Stop
 from sensor_msgs.msg import CompressedImage, JointState
-from std_msgs.msg import Bool, Float32, Header
+from std_msgs.msg import Bool, Empty as EmptyMessage, Float32, Header
 from std_srvs.srv import SetBool, Trigger
 
 from .config import (
@@ -56,7 +55,6 @@ class DriverRequest:
     result: Future
     deadline: float
     upstream: Future | None = None
-    stopping: bool = False
 
     def finish(self, success, message):
         if not self.result.done():
@@ -107,10 +105,18 @@ class InferNode(Node):
         self.create_subscription(CompressedImage, "/usb_camera/image_raw/compressed", self._on_image, image_qos)
         self.prediction = self.create_publisher(JointState, "~/predicted_joint_states", command)
         if self.control:
-            self.arm = self.create_publisher(Jointpos, "/rm_driver/movej_canfd_cmd", command)
+            try:
+                from rm_ros_interfaces.msg import Movej
+            except ImportError as exc:
+                raise RuntimeError(
+                    "control_enabled:=true requires rm_ros_interfaces. Source the robot_control workspace "
+                    "or set control_enabled:=false for prediction-only mode."
+                ) from exc
+            self.movej_speed = max(1, round(self.speed_scale * 100))
+            self.arm = self.create_publisher(Movej, "/rm_driver/movej_cmd", command)
             self.gripper = self.create_publisher(Float32, "/motion_control/gripper_command", command)
-            self.emergency = self.create_publisher(Stop, "/rm_driver/emergency_stop_cmd", command)
-            self.create_subscription(Bool, "/rm_driver/emergency_stop_result", self._on_emergency_result, 10)
+            self.move_stop = self.create_publisher(EmptyMessage, "/rm_driver/move_stop_cmd", command)
+            self.create_subscription(Bool, "/rm_driver/move_stop_result", self._on_move_stop_result, 10)
             self.save_pose = self.create_client(Trigger, "/robot_control/set_initial_pose")
             self.go_home = self.create_client(Trigger, "/robot_control/return_home")
 
@@ -182,98 +188,90 @@ class InferNode(Node):
 
     def _start_inference(self, _request, response):
         if self.estopped or self.pose_request:
-            return _result(response, False, "Emergency stop or pose operation is active")
+            return _result(response, False, "推理已锁定或正在执行位姿操作。")
         if self.running:
-            return _result(response, True, "Inference is already active")
+            return _result(response, True, "推理正在运行。")
+        if self.worker_error:
+            return _result(response, False, f"模型运行失败。错误详情：{self.worker_error}")
         if not self.ready or self.pending:
-            return _result(response, False, self.worker_error or "Model is loading or draining an earlier request")
+            return _result(response, False, "正在加载模型或等待上一次推理请求结束。")
         if self.control and not self.arm.get_subscription_count():
-            return _result(response, False, "RM75 driver command subscriber is unavailable")
+            return _result(response, False, "RM75 驱动的运动指令订阅端未就绪。")
         if self._observation(time.monotonic()) is None:
-            return _result(response, False, "Waiting for synchronized, fresh joint states and right-wrist JPEG")
+            return _result(response, False, "正在等待最新且时间同步的关节反馈和右腕相机 JPEG 图像。")
         self._stop_run()
         self.running = True
-        return _result(response, True, "Inference started")
+        return _result(response, True, "已开始推理。")
 
     def _stop_inference(self, _request, response):
         self._stop_run()
-        return _result(response, True, "Inference stopped")
+        return _result(response, True, "已停止发布推理指令。")
 
     async def _emergency_stop(self, _request, response):
         self._stop_run()
         self.estopped = True
         if not self.control:
-            return _result(response, True, "Local inference emergency-stopped")
+            return _result(response, True, "已停止并锁定本地推理。")
         if self.pose_request:
-            self.pose_request.finish(False, "Interrupted by emergency stop")
+            self.pose_request.finish(False, "位姿操作已被紧急停止请求中断。")
         if self.ack:
-            if self.ack.stopping:
-                return _result(response, *(await self.ack.result))
-            # Stop immediately, even if a release is in progress. Its untagged
-            # reply can no longer be attributed to a specific command.
-            self.ack.finish(False, "Release interrupted by emergency stop")
-            self.ack = None
-            self.ack_ambiguous = True
+            return _result(response, *(await self.ack.result))
         self.stop_confirmed = False
+        self.move_stop.publish(EmptyMessage())
+        # Bool results carry no request ID, so late replies cannot confirm a retry.
         if self.ack_ambiguous:
-            self.emergency.publish(Stop(state=True))
-            return _result(response, False, "Stop sent; verify controller state before restarting this node")
-        return _result(response, *(await self._send_emergency(True)))
-
-    async def _clear_emergency_stop(self, _request, response):
-        if not self.estopped:
-            return _result(response, True, "Emergency stop is already clear")
-        if not self.control:
-            self.estopped = False
-            return _result(response, True, "Local emergency stop cleared; idle")
-        if self.ack or self.pose_request:
-            return _result(response, False, "Waiting for the pending controller operation")
-        if self.ack_ambiguous:
-            return _result(response, False, "Check controller state before restarting this node")
-        if not self.stop_confirmed:
-            return _result(response, False, "A confirmed driver emergency stop is required")
-        return _result(response, *(await self._send_emergency(False)))
-
-    async def _send_emergency(self, stopping):
-        # Bool results carry no request ID, so keep just one acknowledged operation.
-        request = DriverRequest(Future(), time.monotonic() + self.ack_timeout, stopping=stopping)
+            return _result(response, False, "已重发轨迹停止指令。请核对控制器状态后重启推理节点。")
+        request = DriverRequest(Future(), time.monotonic() + self.ack_timeout)
         self.ack = request
-        self.emergency.publish(Stop(state=stopping))
-        return await request.result
+        return _result(response, *(await request.result))
 
-    def _on_emergency_result(self, message):
+    def _clear_emergency_stop(self, _request, response):
+        if not self.estopped:
+            return _result(response, True, "推理未处于紧急停止锁定状态。")
+        if self.ack or self.pose_request:
+            return _result(response, False, "正在等待控制器操作结束，推理保持锁定。")
+        if self.ack_ambiguous:
+            return _result(response, False, "请核对控制器状态后重启推理节点。")
+        if self.control and not self.stop_confirmed:
+            return _result(response, False, "请先确认驱动已成功执行轨迹停止。")
+        self.estopped = self.stop_confirmed = False
+        return _result(response, True, "已解除推理锁定，当前处于待机状态。")
+
+    def _on_move_stop_result(self, message):
         request = self.ack
         if request is None:
             return
-        self.ack = None
         if time.monotonic() >= request.deadline:
-            self.ack_ambiguous = True
-            request.finish(False, "Emergency-stop driver confirmation timed out; node remains locked")
+            self._expire_move_stop()
             return
-        if message.data:
-            if request.stopping:
-                self.stop_confirmed = True
-            else:
-                self.estopped = self.stop_confirmed = False
-        label = "Emergency stop" if request.stopping else "Emergency stop release"
-        request.finish(message.data, f"{label} {'confirmed' if message.data else 'rejected by driver'}")
+        self.ack = None
+        self.stop_confirmed = message.data
+        detail = "驱动已确认轨迹停止，推理保持锁定。" if message.data else "驱动执行轨迹停止失败，推理保持锁定。"
+        request.finish(message.data, detail)
+
+    def _expire_move_stop(self):
+        request, self.ack = self.ack, None
+        self.ack_ambiguous = True
+        request.finish(False, "等待轨迹停止回执超时，推理保持锁定。")
 
     async def _set_initial_pose(self, _request, response):
         if not self.control or self.running or self.estopped or self.pose_request:
-            return _result(response, False, "Setting initial pose requires hardware control and idle state")
-        return _result(response, *(await self._driver_pose(self.save_pose, 5.0)))
+            return _result(response, False, "保存初始位姿需要启用真机控制，并处于待机状态。")
+        success, detail = await self._driver_pose(self.save_pose, 5.0)
+        return _result(response, success, "已保存当前关节角为初始位姿。" if success else detail)
 
     async def _return_home(self, _request, response):
         if not self.control or self.estopped or self.pose_request:
-            return _result(response, False, "Return home requires hardware control and no pending arm operation")
+            return _result(response, False, "返回初始位姿需要启用真机控制、解除推理锁定并等待其他位姿操作结束。")
         self._stop_run()
-        return _result(response, *(await self._driver_pose(self.go_home, 125.0)))
+        success, detail = await self._driver_pose(self.go_home, 125.0)
+        return _result(response, success, "机械臂已返回初始位姿。" if success else detail)
 
     async def _driver_pose(self, client, timeout):
         if not client.service_is_ready():
-            return False, "Controller pose service is unavailable"
+            return False, "控制器的位姿服务未就绪。"
         if self._latest_joints(time.monotonic()) is None:
-            return False, "Waiting for fresh arm feedback"
+            return False, "正在等待最新的关节反馈。"
         upstream = client.call_async(Trigger.Request())
         request = DriverRequest(Future(), time.monotonic() + timeout, upstream=upstream)
         self.pose_request = request
@@ -289,9 +287,7 @@ class InferNode(Node):
 
     def _poll_driver(self, now):
         if self.ack and now >= self.ack.deadline:
-            self.ack.finish(False, "Emergency-stop driver confirmation timed out; node remains locked")
-            self.ack = None
-            self.ack_ambiguous = True
+            self._expire_move_stop()
         request = self.pose_request
         if request is None:
             return
@@ -300,12 +296,12 @@ class InferNode(Node):
             try:
                 upstream = request.upstream.result()
             except Exception as exc:
-                request.finish(False, f"Controller pose service failed: {exc}")
+                request.finish(False, f"调用控制器位姿服务失败。错误详情：{exc}")
             else:
-                request.finish(upstream.success, upstream.message)
+                request.finish(upstream.success, f"控制器返回：{upstream.message}" if upstream.message else "")
         elif now >= request.deadline:
             # The caller gets a timeout, but the arm may still be moving.
-            request.finish(False, "Controller pose service timed out; waiting for its final result")
+            request.finish(False, "等待控制器位姿服务超时，仍在等待控制器结束操作。")
 
     def _poll_worker(self, now):
         try:
@@ -405,7 +401,9 @@ class InferNode(Node):
             q + max(-step, min(step, goal - q))
             for q, goal, step in zip(previous, target, max_steps)
         ]
-        self.arm.publish(Jointpos(joint=command, dof=7, follow=False, expand=0.0))
+        self.arm.publish(self.arm.msg_type(
+            joint=command, speed=self.movej_speed, block=False, trajectory_connect=0, dof=len(JOINT_NAMES)
+        ))
         self.previous_command, self.previous_tick = command, now
 
 
