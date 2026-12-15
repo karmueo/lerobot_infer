@@ -11,6 +11,7 @@ import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
@@ -46,6 +47,9 @@ class KeyboardNode(Node):
             key: self.create_client(Trigger, f"/lerobot_infer/{service}")
             for key, (service, _) in KEY_SERVICES.items()
         }
+        self.create_subscription(
+            String, "/lerobot_infer/feedback_notice", lambda msg: print(f"\n【反馈】{msg.data}", flush=True), 5
+        )
         self.create_timer(0.02, self._poll_input, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _poll_input(self):
