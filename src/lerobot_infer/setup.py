@@ -7,8 +7,12 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/lerobot_infer"]),
         ("share/lerobot_infer", ["package.xml"]),
+        ("share/lerobot_infer/config", ["config/t4_control.yaml"]),
         ("share/lerobot_infer/launch", ["launch/lerobot_infer.launch.py"]),
     ],
     install_requires=["setuptools"],
-    entry_points={"console_scripts": ["lerobot_infer = lerobot_infer.node:main"]},
+    entry_points={"console_scripts": [
+        "lerobot_infer = lerobot_infer.node:main",
+        "analyze_inference = lerobot_infer.analyze_inference:main",
+    ]},
 )

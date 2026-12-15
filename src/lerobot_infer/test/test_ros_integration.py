@@ -1,5 +1,11 @@
 """ROS graph integration tests with an isolated domain and simulated devices."""
 
+import json
+import os
+import re
+import runpy
+from dataclasses import replace
+from pathlib import Path
 from queue import Queue
 import time
 
@@ -10,19 +16,22 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.task import Future
+from rm_ros_interfaces.msg import Dex1Opening
 from sensor_msgs.msg import CompressedImage, JointState
-from std_msgs.msg import Bool, Empty, Float32, Header
+from std_msgs.msg import Bool, Empty, Float32, Header, String
 from std_srvs.srv import SetBool, Trigger
 
-from lerobot_infer.config import JOINT_NAMES
+from lerobot_infer.config import PARAMETERS, ACTION_STEPS, CHUNK_SIZE, JOINT_COUNT, JOINT_NAMES, PREFETCH_STEPS
 from lerobot_infer.node import InferNode
+from lerobot_infer.recording import Recorder
 
 
 class FakeWorker:
-    def __init__(self, *_):
+    def __init__(self, state_dim, steps):
         self.process = self
         self.outbox = Queue()
-        self.outbox.put({"kind": "ready"})
+        self.steps = steps
+        self.outbox.put({"kind": "ready", "state_dim": state_dim, "steps": self.steps})
         self.requests = []
 
     def poll(self):
@@ -32,29 +41,50 @@ class FakeWorker:
         self.requests.append(metadata)
 
     def reply(self, target):
-        self.outbox.put(dict(self.requests[-1], kind="actions", actions=[target] * 10))
+        self.outbox.put(dict(self.requests[-1], kind="actions", actions=[target] * self.steps))
 
 
 class RosGraph:
-    def __init__(self, control):
+    def __init__(self, state_dim, params):
+        self.params = params
+        control = params["control_enabled"]
         driver_messages = pytest.importorskip("rm_ros_interfaces.msg") if control else None
         self.control = control
+        self.state_dim = state_dim
         self.executor = SingleThreadedExecutor()
         self.robot = Node("simulated_robot")
         self.executor.add_node(self.robot)
         self.joints = self.robot.create_publisher(JointState, "/joint_states", 10)
         self.image = self.robot.create_publisher(CompressedImage, "/usb_camera/image_raw/compressed", 10)
+        self.aggregate_gripper_state = self.robot.create_publisher(Dex1Opening, "/motion_control/gripper_feedback", 10)
+        self.side = "left" if params["gripper_motor_id"] == 1 else "right"
+        self.epochs = (4, 0) if self.side == "left" else (0, 7)
+        self.gripper_state = self.robot.create_publisher(Dex1Opening, f"/motion_control/{self.side}_gripper_state", 10)
         self.ack = self.robot.create_publisher(Bool, "/rm_driver/move_stop_result", 10)
-        self.commands, self.predictions, self.gripper, self.move_stops = [], [], [], []
+        self.commands, self.predictions, self.move_stops = [], [], []
+        self.aggregate_gripper, self.selected_gripper = [], []
+        self.gripper_predictions = []
+        self.gripper_feedback = 0.25
         self.saved = [0.0] * 7
         self.positions = [0.01 * i for i in range(7)]
         self.home_calls = 0
         self.home_completion = None
         self.feedback = True
+        self.joint_feedback = True
+        self.jpeg = b"simulated-jpeg"
         self.robot.create_subscription(JointState, "/lerobot_infer/predicted_joint_states", self.predictions.append, 10)
-        self.robot.create_subscription(Float32, "/motion_control/gripper_command", self.gripper.append, 10)
+        self.robot.create_subscription(Float32, "/lerobot_infer/predicted_gripper_opening",
+                                       self.gripper_predictions.append, 10)
+        aggregate_subscription = self.robot.create_subscription(
+            Dex1Opening, "/motion_control/gripper_target", self.aggregate_gripper.append, 10
+        )
+        selected_subscription = self.robot.create_subscription(
+            Dex1Opening, f"/motion_control/{self.side}_gripper_command", self.selected_gripper.append, 10
+        )
+        self.gripper_subscription = selected_subscription if state_dim > JOINT_COUNT else aggregate_subscription
         if driver_messages is not None:
             self.robot.create_subscription(driver_messages.Movej, "/rm_driver/movej_cmd", self.commands.append, 10)
+            self.robot.create_subscription(driver_messages.Jointpos, "/rm_driver/movej_canfd_cmd", self.commands.append, 10)
             self.robot.create_subscription(Empty, "/rm_driver/move_stop_cmd", self.move_stops.append, 10)
         self.robot.create_service(Trigger, "/robot_control/set_initial_pose", self.save)
         self.home_group = ReentrantCallbackGroup()
@@ -71,13 +101,19 @@ class RosGraph:
         if control:
             self.wait(lambda: self.gateway.arm.get_subscription_count()
                       and self.gateway.move_stop.get_subscription_count()
+                      and self.gateway.gripper.get_subscription_count()
+                      and self.gateway._fresh_gripper_feedback() is not None
                       and self.ack.get_subscription_count())
 
+    @property
+    def gripper(self):
+        return self.selected_gripper if self.state_dim > JOINT_COUNT else self.aggregate_gripper
+
     def create_gateway(self):
+        steps = CHUNK_SIZE if self.params.get("execution_mode") == "timestamp" else ACTION_STEPS
         node = InferNode(
-            worker_factory=FakeWorker,
-            parameter_overrides=[Parameter("control_enabled", value=self.control),
-                                 Parameter("emergency_ack_timeout_s", value=0.18)],
+            worker_factory=lambda _, settings: FakeWorker(self.state_dim, steps),
+            parameter_overrides=[Parameter(key, value=value) for key, value in self.params.items()],
         )
         self.executor.add_node(node)
         return node
@@ -85,9 +121,16 @@ class RosGraph:
     def send_observation(self):
         if self.feedback:
             header = Header(stamp=self.robot.get_clock().now().to_msg())
-            self.joints.publish(JointState(header=header, name=list(reversed(JOINT_NAMES)),
-                                           position=list(reversed(self.positions))))
-            self.image.publish(CompressedImage(header=header, format="jpeg", data=b"simulated-jpeg"))
+            if self.joint_feedback:
+                self.joints.publish(JointState(header=header, name=list(reversed(JOINT_NAMES)),
+                                               position=list(reversed(self.positions))))
+            self.image.publish(CompressedImage(header=header, format="jpeg", data=self.jpeg))
+            self.aggregate_gripper_state.publish(Dex1Opening(opening=0.75, left_feedback_epoch=4,
+                                                             right_feedback_epoch=7))
+            if self.gripper_feedback is not None:
+                self.gripper_state.publish(Dex1Opening(opening=self.gripper_feedback,
+                                                       left_feedback_epoch=self.epochs[0],
+                                                       right_feedback_epoch=self.epochs[1]))
 
     def save(self, _req, res):
         self.saved = list(self.positions)
@@ -125,19 +168,195 @@ class RosGraph:
 
 
 @pytest.fixture
-def graph(request, monkeypatch, tmp_path):
+def state_dim():
+    return JOINT_COUNT
+
+
+@pytest.fixture
+def arm_command_mode():
+    return "movej"
+
+
+@pytest.fixture
+def recording(request, tmp_path, monkeypatch):
+    mode = getattr(request, "param", None)
+    if mode:
+        parent = tmp_path / "recordings"
+        monkeypatch.chdir(tmp_path)
+        if mode != "disabled":
+            monkeypatch.setitem(PARAMETERS, "record_enabled", True)
+        if mode != "default":
+            monkeypatch.setitem(PARAMETERS, "record_dir", str(parent))
+        if mode == "slow":
+            # The consumer cannot drain its queue while the disk is stalled.
+            monkeypatch.setattr(Recorder, "_write", lambda self: self.finished.wait())
+        elif mode == "disk_error":
+            parent.write_text("Not a directory")
+        elif mode != "disabled" and not Path(os.environ.get("HANDUMI_ROOT", "/home/scl/work/handumi-sw")).is_dir():
+            pytest.skip("HandUMI writer not installed")
+    return mode
+
+
+@pytest.fixture
+def motor_id():
+    return PARAMETERS["gripper_motor_id"]
+
+
+def launch_params(filename=None, *extra):
+    from launch import LaunchContext
+    from launch.actions import DeclareLaunchArgument
+
+    root = Path(__file__).resolve().parents[1]
+    launch = runpy.run_path(str(root / "launch/lerobot_infer.launch.py"))
+    argv = [] if filename is None else [f"config:={root / 'config' / filename}"]
+    context = LaunchContext(argv=argv + list(extra))
+    context.launch_configurations.update(arg.split(":=", 1) for arg in context.argv)
+    for action in launch["generate_launch_description"]().entities:
+        if isinstance(action, DeclareLaunchArgument):
+            action.execute(context)
+    return launch["_parameters"](context)
+
+
+def test_launch_requires_only_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path))
+    with pytest.raises(RuntimeError, match="config"):
+        launch_params()
+    for arg in ("experiment:=T4", "control_enabled:=false", "checkpoint_path:=x", "config:=other.yaml", "typo:=1"):
+        with pytest.raises(ValueError, match="config"):
+            launch_params("t4_control.yaml", arg)
+    params = launch_params("t4_control.yaml")
+    assert params["config_path"].endswith("/t4_control.yaml")
+    assert params["execution_mode"] == "timestamp"
+
+
+@pytest.fixture
+def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording, motor_id):
+    monkeypatch.setitem(PARAMETERS, "gripper_motor_id", motor_id)
     monkeypatch.setenv("ROS_DOMAIN_ID", "107")
     monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
     monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path))
     rclpy.init()
     setup = None
     try:
-        setup = RosGraph(request.param)
+        if request.param == "t4_control.yaml":
+            monkeypatch.chdir(tmp_path)
+            params = dict(launch_params("t4_control.yaml"), control_enabled=True)
+        else:
+            params = dict(control_enabled=request.param, arm_command_mode=arm_command_mode,
+                          gripper_motor_id=motor_id, emergency_ack_timeout_s=0.18)
+        setup = RosGraph(state_dim, params)
         yield setup
     finally:
         if setup is not None:
             setup.close()
         rclpy.try_shutdown()
+
+
+@pytest.mark.parametrize("graph", ["t4_control.yaml"], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_t4_keyboard_start_and_stop(graph, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "infer_karboard"))
+    from infer_karboard.node import KeyboardNode
+
+    node = graph.gateway
+    assert node.control and node.gripper_side == "left" and node.arm_command_mode == "canfd"
+    assert node.schedule.timestamp and node.schedule.blend == 0.1
+    assert node.params["velocity_limit_mode"] == "uniform" and node.output_steps == 50
+    reader, writer = os.pipe()
+    keyboard = KeyboardNode(reader)
+    graph.executor.add_node(keyboard)
+    try:
+        graph.wait(lambda: all(keyboard.clients_by_key[k].service_is_ready() for k in (b"s", b"e")))
+        assert not (node.running or node.worker.requests or graph.commands or graph.gripper)
+        os.write(writer, b"s")
+        graph.wait(lambda: node.pending is not None)
+        assert node.worker.requests[0]["positions"] == [*graph.positions, 0.25]
+        node.worker.reply([0.2] * JOINT_COUNT + [0.625])
+        graph.wait(lambda: graph.commands and graph.selected_gripper)
+        first = graph.commands[0]
+        assert not first.follow and first.dof == 7
+        scale = (3.14 * 0.25 / 30) / 0.2
+        assert list(first.joint) == pytest.approx([q + (0.2 - q) * scale for q in graph.positions])
+        grip = graph.selected_gripper[0]
+        assert (grip.opening, grip.left_feedback_epoch, grip.right_feedback_epoch) == (0.625, 4, 0)
+        assert not graph.aggregate_gripper
+        graph.wait(lambda: node.pending is not None)
+        os.write(writer, b"e")
+        graph.wait(lambda: not node.running)
+        assert not node.schedule.layers
+        node.worker.reply([0.1] * JOINT_COUNT + [0.125])
+        graph.wait(lambda: node.pending is None)
+        assert not node.schedule.layers and all(g.opening == 0.625 for g in graph.selected_gripper)
+    finally:
+        graph.executor.remove_node(keyboard)
+        keyboard.destroy_node()
+        os.close(reader)
+        os.close(writer)
+
+
+@pytest.mark.parametrize("graph", ["t4_control.yaml"], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+@pytest.mark.parametrize("outage", [1.0, 3.0])
+def test_t4_joint_outage_requires_fresh_start(graph, outage):
+    node = graph.gateway
+    notices = []
+    graph.robot.create_subscription(String, "/lerobot_infer/feedback_notice", notices.append, 5)
+    graph.wait(lambda: node.feedback_notice.get_subscription_count() > 0)
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    node.worker.reply([0.1] * JOINT_COUNT + [0.625])
+    graph.wait(lambda: graph.commands and graph.gripper and node.pending is not None)
+    graph.joint_feedback = False
+    lost = time.monotonic()
+    graph.wait(lambda: not node.running, timeout=0.5)
+    assert node.recovery and not node.schedule.layers and node.previous_command is None
+    node.worker.reply([0.2] * JOINT_COUNT + [0.95])
+    graph.wait(lambda: node.pending is None)
+    assert not graph.result(graph.call("start_inference")).success
+    assert not graph.result(graph.call("set_gripper_open", True)).success
+    counts = len(graph.commands), len(graph.gripper)
+    graph.wait(lambda: time.monotonic() - lost >= outage)
+    assert not node.recovery.ready and not node.running
+    graph.positions = [-0.4] * 7
+    graph.gripper_feedback = 0.4
+    graph.joint_feedback = True
+    graph.wait(lambda: node.recovery.since is not None)
+    assert not graph.result(graph.call("start_inference")).success
+    if outage == 3.0:
+        graph.joint_feedback = False
+        graph.wait(lambda: node.recovery.since is None)
+        graph.joint_feedback = True
+    graph.wait(lambda: node.recovery.ready and len(notices) >= 2)
+    assert "清空轨迹" in notices[0].data and "按 s" in notices[-1].data
+    assert not node.running and (len(graph.commands), len(graph.gripper)) == counts
+    assert len(node.worker.requests) == 2
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    assert node.recovery is None
+    assert node.worker.requests[-1]["positions"] == pytest.approx([*graph.positions, 0.4])
+    node.worker.reply([0.0] * JOINT_COUNT + [0.45])
+    graph.wait(lambda: len(graph.commands) > counts[0] and len(graph.gripper) > counts[1])
+    assert graph.commands[counts[0]].joint[0] == pytest.approx(-0.4 + 3.14 * 0.25 / 30)
+    assert graph.gripper[counts[1]].opening == pytest.approx(0.45)
+    assert graph.result(graph.call("stop_inference")).success
+
+
+@pytest.mark.parametrize("graph", ["t4_control.yaml"], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_t4_cold_start_withholds_both_targets_until_fresh_reply(graph):
+    node = graph.gateway
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    stamp = node.used_image_stamp
+    node.pending = replace(node.pending, observation_time=time.monotonic() - 0.75 * node.schedule.horizon / 30)
+    node.worker.reply([0.2] * JOINT_COUNT + [0.8])
+    graph.wait(lambda: len(node.worker.requests) == 2)
+    assert node.used_image_stamp > stamp and node.completed_requests == 0
+    assert not (graph.commands or graph.gripper or graph.predictions or graph.gripper_predictions)
+    node.worker.reply([0.1] * JOINT_COUNT + [0.25])
+    graph.wait(lambda: graph.commands and graph.gripper)
+    assert node.completed_requests == 1 and graph.gripper[0].opening == 0.25
+    assert graph.result(graph.call("stop_inference")).success
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
@@ -156,11 +375,12 @@ def test_actuation_and_home(graph):
     assert first.speed == 25 and not first.block and first.trajectory_connect == 0
     assert first.joint[0] == pytest.approx(3.14 * 0.25 / 30)
     assert graph.result(graph.call("set_gripper_open", True)).success
-    graph.wait(lambda: graph.gripper and graph.gripper[-1].data == 1.0)
+    graph.wait(lambda: graph.gripper and graph.gripper[-1].opening == 1.0)
     assert graph.result(graph.call("set_gripper_open", False)).success
-    graph.wait(lambda: graph.gripper[-1].data == 0.0)
+    graph.wait(lambda: graph.gripper[-1].opening == 0.0)
     graph.wait(lambda: len(graph.gateway.worker.requests) == 2)
     assert graph.result(graph.call("return_home")).success
+    graph.wait(lambda: graph.gripper[-1].opening == 1.0)
     count = len(graph.commands)
     graph.gateway.worker.reply([0.2] * 7)
     graph.wait(lambda: graph.gateway.pending is None)
@@ -171,9 +391,112 @@ def test_actuation_and_home(graph):
     graph.gateway.destroy_node()
     graph.positions = [0.5] * 7
     graph.gateway = graph.create_gateway()
-    graph.wait(lambda: graph.gateway.go_home.service_is_ready() and graph.gateway.joints)
+    graph.wait(lambda: graph.gateway.go_home.service_is_ready() and graph.gateway.joints
+               and graph.gateway._fresh_gripper_feedback() is not None)
     assert graph.result(graph.call("return_home")).success
     assert graph.positions == graph.saved and graph.home_calls == 2
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+@pytest.mark.parametrize("arm_arrived, dex1_available", [(True, True), (False, True), (True, False)])
+def test_return_home_opens_dex1_after_arm_arrives(graph, arm_arrived, dex1_available):
+    if not dex1_available:
+        graph.robot.destroy_subscription(graph.gripper_subscription)
+        graph.wait(lambda: not graph.gateway.gripper.get_subscription_count())
+
+    graph.home_completion = Future()
+    home = graph.call("return_home")
+    graph.wait(lambda: graph.home_calls == 1)
+    assert not graph.result(graph.call("set_gripper_open", True)).success
+    assert not graph.gripper
+
+    graph.home_completion.set_result(arm_arrived)
+    result = graph.result(home)
+    assert result.success == (arm_arrived and dex1_available)
+    if result.success:
+        graph.wait(lambda: graph.gripper)
+        assert [(message.opening, message.left_feedback_epoch, message.right_feedback_epoch)
+                for message in graph.gripper] == [(1.0, *graph.epochs)]
+    else:
+        assert not graph.gripper
+        if arm_arrived:
+            assert "Dex1" in result.message
+    assert not graph.aggregate_gripper
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_return_home_drops_gripper_open_if_feedback_lost(graph):
+    graph.home_completion = Future()
+    home = graph.call("return_home")
+    graph.wait(lambda: graph.home_calls == 1)
+    graph.gripper_feedback = None
+    graph.wait(lambda: graph.gateway._fresh_gripper_feedback() is None)
+    graph.home_completion.set_result(True)
+    result = graph.result(home)
+    assert not result.success and "夹爪反馈" in result.message
+
+    graph.gripper_feedback = 0.25
+    graph.wait(lambda: graph.gateway._fresh_gripper_feedback() is not None)
+    assert not (graph.selected_gripper or graph.aggregate_gripper)
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_return_home_without_model_does_not_select_a_gripper(graph):
+    graph.gateway.state_dim = None
+    result = graph.result(graph.call("return_home"))
+    assert result.success and "模型输入维度未就绪" in result.message
+    assert not (graph.selected_gripper or graph.aggregate_gripper)
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+@pytest.mark.parametrize("arm_command_mode", ["movej", "canfd"])
+@pytest.mark.parametrize("motor_id", [1, 0])
+def test_policy_controls_gripper_with_arm(graph, arm_command_mode):
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: graph.gateway.pending is not None)
+    assert graph.gateway.worker.requests[0]["positions"] == [*graph.positions, 0.25]
+    assert not graph.result(graph.call("set_gripper_open", True)).success
+
+    graph.gateway.worker.reply([0.2] * JOINT_COUNT + [0.625])
+    graph.wait(lambda: graph.commands and graph.predictions and graph.gripper and graph.gripper_predictions)
+    assert graph.commands[0].dof == len(graph.commands[0].joint) == JOINT_COUNT
+    if arm_command_mode == "canfd":
+        assert not graph.commands[0].follow and graph.commands[0].expand == 0
+        assert graph.commands[0].joint[0] == pytest.approx(3.14 * 0.25 / 30)
+        assert graph.robot.count_publishers("/rm_driver/movej_cmd") == 0
+    assert list(graph.predictions[0].position) == [0.2] * JOINT_COUNT
+    assert graph.gripper[0].opening == graph.gripper_predictions[0].data == 0.625
+    assert (graph.gripper[0].left_feedback_epoch, graph.gripper[0].right_feedback_epoch) == graph.epochs
+    assert not graph.aggregate_gripper
+
+    graph.robot.destroy_subscription(graph.gripper_subscription)
+    graph.wait(lambda: not graph.gateway.running and not graph.gateway.gripper.get_subscription_count())
+    assert "Dex1" in graph.result(graph.call("start_inference")).message
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_policy_requires_synchronized_gripper_feedback(graph):
+    graph.gripper_feedback = None
+    graph.wait(lambda: graph.gateway._observation(time.monotonic()) is None)
+    graph.gripper_state.publish(Dex1Opening(opening=0.75, right_feedback_epoch=7))
+    result = graph.result(graph.call("start_inference"))
+    assert not result.success and "夹爪开度" in result.message
+
+    graph.gripper_feedback = 0.0
+    graph.wait(lambda: graph.gateway._observation(time.monotonic()) is not None)
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: graph.gateway.pending is not None)
+    assert graph.gateway.worker.requests[0]["positions"] == [*graph.positions, 0.0]
+    graph.gripper_feedback = None
+    graph.wait(lambda: not graph.gateway.running)
+    graph.gateway.worker.reply([0.2] * JOINT_COUNT + [0.5])
+    graph.wait(lambda: graph.gateway.pending is None)
+    assert not (graph.commands or graph.gripper)
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
@@ -236,18 +559,61 @@ def test_emergency_stop_preempts_running_home(graph):
     graph.ack.publish(Bool(data=True))
     assert graph.result(stop).success
     assert not graph.result(graph.call("clear_emergency_stop")).success
-    graph.home_completion.set_result(False)
+    graph.home_completion.set_result(True)  # The driver's success can arrive after cancellation.
     graph.wait(lambda: graph.gateway.pose_request is None)
     assert graph.result(graph.call("clear_emergency_stop")).success
-    assert not graph.commands and not graph.gateway.running
+    assert not (graph.commands or graph.gripper or graph.gateway.running)
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)
-def test_prediction_only(graph):
+@pytest.mark.parametrize("reply_after_ticks", [2, PREFETCH_STEPS, PREFETCH_STEPS + 2])
+def test_prefetch_skips_overlapping_actions(graph, monkeypatch, reply_after_ticks):
+    gateway = graph.gateway
+    assert graph.result(graph.call("start_inference")).success
+    worker = gateway.worker
+    published = []
+    stamp = gateway.used_image_stamp
+    image = CompressedImage(data=b"jpeg")
+
+    def observation(_now):
+        nonlocal stamp
+        stamp += 1
+        return stamp, image, graph.positions
+
+    def reply(first):
+        actions = [[float(i)] * JOINT_COUNT for i in range(first, first + ACTION_STEPS)]
+        worker.outbox.put(dict(worker.requests[-1], kind="actions", actions=actions))
+
+    monkeypatch.setattr(gateway, "_observation", observation)
+    monkeypatch.setattr(gateway, "_publish_action", lambda now, action: published.append(action[0]))
+    gateway._tick()
+    reply(0)
+    for _ in range(ACTION_STEPS - PREFETCH_STEPS):
+        gateway._tick()
+    assert len(worker.requests) == 2 and len(gateway.actions) == PREFETCH_STEPS
+    for _ in range(reply_after_ticks):
+        gateway._tick()
+    assert len(worker.requests) == 2
+    assert len(published) == ACTION_STEPS - PREFETCH_STEPS + min(reply_after_ticks, PREFETCH_STEPS)
+    reply(ACTION_STEPS - PREFETCH_STEPS)
+    for _ in range(len(gateway.actions) + ACTION_STEPS - PREFETCH_STEPS):
+        gateway._tick()
+    assert published == list(range(2 * ACTION_STEPS - PREFETCH_STEPS))
+
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
+@pytest.mark.parametrize("state_dim", [7, 8])
+def test_prediction_only(graph, state_dim):
     assert graph.result(graph.call("start_inference")).success
     graph.wait(lambda: graph.gateway.pending is not None)
-    graph.gateway.worker.reply([0.2] * 7)
+    targets = [0.2] * JOINT_COUNT
+    if state_dim > JOINT_COUNT:
+        targets.append(1.2)
+    graph.gateway.worker.reply(targets)
     graph.wait(lambda: graph.predictions)
+    if state_dim > JOINT_COUNT:
+        graph.wait(lambda: graph.gripper_predictions)
+        assert graph.gripper_predictions[0].data == 1.0
     assert graph.result(graph.call("emergency_stop")).success
     assert not graph.result(graph.call("set_gripper_open", True)).success
     assert not graph.result(graph.call("return_home")).success
@@ -256,20 +622,147 @@ def test_prediction_only(graph):
     assert not (graph.commands or graph.gripper or graph.move_stops)
     assert graph.robot.count_publishers("/rm_driver/move_stop_cmd") == 0
     assert graph.robot.count_publishers("/rm_driver/movej_cmd") == 0
-    assert graph.robot.count_publishers("/motion_control/gripper_command") == 0
+    assert graph.robot.count_publishers("/rm_driver/movej_canfd_cmd") == 0
+    assert graph.robot.count_publishers("/motion_control/gripper_target") == 0
+    assert graph.robot.count_publishers("/motion_control/left_gripper_command") == 0
+    assert graph.robot.count_publishers("/motion_control/right_gripper_command") == 0
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
-def test_stale_feedback_and_outside_limits(graph):
+@pytest.mark.parametrize("state_dim", [7, 8])
+def test_stale_feedback_and_outside_limits(graph, state_dim):
     assert graph.result(graph.call("start_inference")).success
     graph.wait(lambda: graph.gateway.pending is not None)
-    graph.gateway.worker.reply([5.0] * 7)
+    gripper_action = [0.5] if state_dim > JOINT_COUNT else []
+    graph.gateway.worker.reply([5.0] * JOINT_COUNT + gripper_action)
     graph.wait(lambda: not graph.gateway.running)
-    assert not graph.commands
+    assert not (graph.commands or graph.gripper)
     assert graph.result(graph.call("start_inference")).success
     graph.wait(lambda: graph.gateway.pending is not None)
     graph.feedback = False
     graph.wait(lambda: not graph.gateway.running)
-    graph.gateway.worker.reply([0.2] * 7)
+    graph.gateway.worker.reply([0.2] * JOINT_COUNT + gripper_action)
     graph.wait(lambda: graph.gateway.pending is None)
-    assert not graph.commands
+    assert not (graph.commands or graph.gripper)
+
+
+@pytest.mark.parametrize("graph,state_dim", [(False, 8), (True, 7), (True, 8)], indirect=["graph"])
+@pytest.mark.parametrize("recording", ["enabled"], indirect=True)
+def test_recording_sessions_and_late_results(graph, state_dim):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    graph.jpeg = cv2.imencode(".jpg", np.zeros((32, 48, 3), dtype=np.uint8))[1].tobytes()
+    graph.gripper_feedback = 0.25
+    node = graph.gateway
+    graph.wait(lambda: bytes(node.image[2].data) == graph.jpeg)
+    if graph.control and state_dim == 7:
+        assert graph.result(graph.call("set_gripper_open", True)).success
+        graph.wait(lambda: bool(node.record_openings))
+    for _ in range(2):
+        assert graph.result(graph.call("start_inference")).success
+        graph.wait(lambda: node.pending is not None)
+        node.worker.reply([0.4] * state_dim)
+        graph.wait(lambda: node.pending is not None and node.pending.overlap_steps > 0)
+        stop = graph.call("emergency_stop")
+        if graph.control:
+            graph.wait(lambda: node.ack is not None)
+            graph.ack.publish(Bool(data=True))
+        assert graph.result(stop).success
+        node.worker.reply([0.1] * state_dim)
+        graph.wait(lambda: node.pending is None)
+        assert graph.result(graph.call("clear_emergency_stop")).success
+    node.recorder.close()
+    assert not node.recorder.error
+    folder = node.recorder.path
+    log = [json.loads(line) for line in (folder / "diagnostics/events.jsonl").read_text().splitlines()]
+    requests = [e for e in log if e["kind"] == "request"]
+    assert [e["positions"] for e in requests] == [r["positions"] for r in node.worker.requests]
+    assert all((folder / "diagnostics" / e["jpeg"]).read_bytes() == graph.jpeg for e in requests)
+    assert [e["status"] for e in log if e["kind"] == "result"] == ["actions", "late"] * 2
+    assert [e["reason"] for e in log if e["kind"] == "end"] == ["emergency_stop"] * 2
+    assert (folder / "raw/meta/info.json").exists() == graph.control
+    if graph.control:
+        assert len({e["generation"] for e in log if e["kind"] == "episode"}) == 2
+        graph.robot.destroy_subscription(graph.gripper_subscription)
+        graph.wait(lambda: node.gripper.get_subscription_count() == 0)
+        assert not graph.result(graph.call("set_gripper_open", True)).success
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("recording", ["slow", "disk_error"], indirect=True)
+def test_recording_failure_keeps_actuating(graph, recording):
+    node = graph.gateway
+    node.inference_timeout = 8.0
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    if recording == "slow":
+        for i in range(65):
+            node.recorder.put("request", request_id=i, generation=node.generation)
+    graph.wait(lambda: node.record_error_reported, timeout=7)
+    node.worker.reply([0.1] * JOINT_COUNT)
+    graph.wait(lambda: graph.commands)
+    assert node.running
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
+@pytest.mark.parametrize("recording", ["default", "disabled"], indirect=True)
+def test_recording_switch_and_default_path(graph, recording, tmp_path):
+    recorder = graph.gateway.recorder
+    if recording == "disabled":
+        assert recorder is None
+        assert not (tmp_path / "recordings").exists()
+    else:
+        assert recorder.path.parent == tmp_path / "outputs"
+        assert re.fullmatch(r"infer_record_\d{8}_\d{6}_[a-z0-9_]+", recorder.path.name)
+        recorder.close()
+        assert (recorder.path / "diagnostics/events.jsonl").is_file()
+
+
+@pytest.mark.parametrize("graph,state_dim", [(False, 7), (False, 8)], indirect=["graph"])
+@pytest.mark.parametrize("recording", ["enabled"], indirect=True)
+def test_timestamp_prediction_diagnostics(graph, state_dim):
+    from lerobot_infer.trajectory import ActionSchedule
+
+    node = graph.gateway
+    node.schedule = ActionSchedule(dict(PARAMETERS, execution_mode="timestamp", velocity_limit_mode="uniform"))
+    node.output_steps = 50
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    request = node.worker.requests[-1]
+    node.worker.outbox.put(dict(request, kind="actions", actions=[[0.01 * i] * state_dim for i in range(50)]))
+    graph.wait(lambda: len(graph.predictions) >= 2)
+    assert graph.result(graph.call("stop_inference")).success
+    assert not node.schedule.layers
+    node.recorder.close()
+    events = [json.loads(line) for line in (node.recorder.path / "diagnostics/events.jsonl").read_text().splitlines()]
+    ticks = [e for e in events if e["kind"] == "tick"]
+    assert ticks and all(e["simulated"] and len(e["command"]) == 7 for e in ticks)
+    assert ticks[0]["remaining_ms"] > ticks[1]["remaining_ms"]
+    assert not (graph.commands or graph.gripper or graph.move_stops)
+    assert graph.robot.count_publishers("/rm_driver/movej_canfd_cmd") == 0
+
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
+def test_timestamp_clock_jump_stops_and_invalidates_pending(graph):
+    from lerobot_infer.trajectory import ActionSchedule
+
+    node = graph.gateway
+    node.schedule = ActionSchedule(dict(PARAMETERS, execution_mode="timestamp"))
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    node.clock_offset -= 1
+    graph.wait(lambda: not node.running)
+    node.worker.reply([0.1] * 7)
+    graph.wait(lambda: node.pending is None)
+    assert not node.schedule.layers and not graph.predictions
+
+
+@pytest.mark.parametrize("graph", [True], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_manual_gripper_requires_known_model_dimension(graph):
+    graph.gateway.state_dim = None
+    graph.wait(lambda: graph.gateway._fresh_gripper_feedback() is not None
+               and graph.gateway.aggregate_gripper.get_subscription_count())
+    for opening in (True, False):
+        assert not graph.result(graph.call("set_gripper_open", opening)).success
+    assert not (graph.selected_gripper or graph.aggregate_gripper)

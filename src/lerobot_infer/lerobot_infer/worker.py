@@ -6,6 +6,7 @@ from pathlib import Path
 from queue import Full, Queue
 import subprocess
 from threading import Thread
+from time import monotonic
 
 from .protocol import receive, send
 
@@ -51,6 +52,7 @@ class Worker:
                     metadata, jpeg = request
                     send(self.writer, metadata, jpeg)
                     response, _ = receive(self.reader)
+                    response["received"] = monotonic()
                     self.outbox.put(response)
         except (OSError, EOFError, ValueError) as exc:
             self.outbox.put({"kind": "fatal", "message": str(exc)})

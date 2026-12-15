@@ -1,0 +1,185 @@
+"""Compare online ACT chunks with offline predictions on the corresponding inputs."""
+
+import argparse
+import json
+import sys
+from contextlib import redirect_stdout
+from dataclasses import fields
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from .config import IMAGE_KEY, JOINT_COUNT
+from .model import ActModel, ModelSettings
+
+
+def raw_frames(root, episodes, requests):
+    import pyarrow.parquet as pq
+
+    wanted = {(r["generation"], r["stamp_ns"]) for r in requests}
+    mapping = {}
+    for event in episodes:
+        episode = event["episode"]
+        table = root / "raw/episodes" / f"{episode:06d}" / "samples.parquet"
+        stamps = pq.read_table(table, columns=["image_stamp_ns"]).column(0)
+        for frame, stamp in enumerate(stamps.to_pylist()):
+            key = (event["generation"], stamp)
+            if key in wanted:
+                mapping[key] = (episode, frame)
+    return mapping
+
+
+def converted_dataset(path, episodes):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    data = LeRobotDataset("local/inference", root=path, video_backend="pyav", return_uint8=True)
+    names = [f"joint{i}.pos" for i in range(1, 8)] + ["right_gripper.normalized"]
+    if data.meta.features["observation.state"]["names"] != names:
+        raise ValueError("Converted dataset has a different joint/gripper layout")
+    if len(episodes) != data.meta.total_episodes:
+        raise ValueError("Episode count differs from the recording")
+    for event in episodes:
+        info = data.meta.episodes[event["episode"]]
+        if int(info["dataset_to_index"]) - int(info["dataset_from_index"]) != event["frames"] - 1:
+            raise ValueError(f"Converted episode {event['episode']} has a different length")
+    return data
+
+
+def read_events(diagnostics):
+    events = []
+    with (diagnostics / "events.jsonl").open("rb") as stream:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                print("Incomplete final recording event; replaying complete events", file=sys.stderr)
+                break
+            events.append(json.loads(line))
+    return events
+
+
+def replay_settings(settings, args):
+    options = {f.name: settings[f.name] for f in fields(ModelSettings) if f.name in settings}
+    if args.checkpoint_path:
+        options.update(checkpoint_path=args.checkpoint_path, backend="torch")
+    if args.device:
+        options["device"] = args.device
+        if args.device == "cpu":
+            options["torch_precision"] = "fp32"
+    return ModelSettings(**options)
+
+
+def dataset_inputs(data, index, state_dim):
+    item = data[index]
+    state = item["observation.state"].numpy()[:state_dim]
+    image = item[IMAGE_KEY]
+    if data.meta.features[IMAGE_KEY]["dtype"] == "image":
+        # LeRobot 的 return_uint8 仅作用于视频，图像列返回 0～1 的张量。
+        image = image.mul(255).round().byte()
+    rgb = image.permute(1, 2, 0).contiguous().numpy()
+    return state, rgb
+
+
+def compare_actions(actions, actual, state_dim, request_id, parser):
+    if actions is None:
+        return {"offline_actions": actual}
+
+    online = np.asarray(actions)
+    if online.ndim != 2 or online.shape[1] != state_dim or not 0 < len(online) <= len(actual):
+        parser.error(f"Incompatible recorded action shape {online.shape} for request {request_id}")
+
+    delta = np.abs(np.asarray(actual[:len(online)]) - online)
+    joints = delta[:, :JOINT_COUNT]
+    step, axis = np.unravel_index(joints.argmax(), joints.shape)
+    metrics = {
+        "compared_steps": len(online),
+        "joint_max_rad": joints.max(axis=0).tolist(),
+        "worst_step": int(step),
+        "worst_joint": int(axis) + 1,
+        "max_rad": float(joints[step, axis]),
+    }
+    if state_dim > JOINT_COUNT:
+        metrics["gripper_max_abs"] = float(delta[:, -1].max())
+    return metrics
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("session", type=Path)
+    parser.add_argument("--dataset", type=Path, help="Use converted LeRobot frames instead of original JPEGs")
+    parser.add_argument("--checkpoint-path", help="Use a compatible PyTorch checkpoint")
+    parser.add_argument("--device")
+    args = parser.parse_args()
+    diagnostics = args.session / "diagnostics"
+    events = read_events(diagnostics)
+    starts = {e["generation"]: e for e in events if e["kind"] == "start"}
+    results = {e["request_id"]: e for e in events if e["kind"] == "result"}
+    ends = {e["generation"]: e for e in events if e["kind"] == "end"}
+    requests = [e for e in events if e["kind"] == "request"]
+    episodes = [e for e in events if e["kind"] == "episode"]
+    mapping = {}
+    if args.dataset:
+        mapping = raw_frames(args.session, episodes, requests)
+        data = converted_dataset(args.dataset, episodes)
+    model = loaded_settings = None
+    for request in requests:
+        generation, request_id = request["generation"], request["request_id"]
+        source = "lerobot_dataset" if args.dataset else "original_jpeg"
+        report = {
+            "request_id": request_id,
+            "generation": generation,
+            "stamp_ns": request["stamp_ns"],
+            "image": request["jpeg"],
+            "source": source,
+            "overlap_steps": request["overlap_steps"],
+        }
+        raw_frame = mapping.get((generation, request["stamp_ns"]))
+        if raw_frame is not None:
+            report["episode"], report["frame"] = raw_frame
+        result = results.get(request_id, {})
+        end = ends.get(generation, {})
+        if end.get("pending") == request_id:
+            report["interrupted_by"] = end["reason"]
+        report.update(online_status=result.get("status", end.get("reason", "incomplete")),
+                      online_model_ms=result.get("model_ms"), online_roundtrip_ms=result.get("roundtrip_ms"))
+        if args.dataset:
+            if raw_frame is None:
+                print(json.dumps(dict(report, skipped="outside_raw_episode")))
+                continue
+            episode, frame = raw_frame
+            info = data.meta.episodes[episode]
+            index = int(info["dataset_from_index"]) + frame
+            if index >= int(info["dataset_to_index"]):
+                print(json.dumps(dict(report, skipped="terminal_frame")))
+                continue
+
+        settings = replay_settings(starts[generation]["settings"], args)
+        if settings != loaded_settings:
+            # Release the previous model before allocating the next one on the GPU.
+            model = None
+            with redirect_stdout(sys.stderr):
+                model = ActModel(settings)
+                if settings.model_warmup_steps:
+                    model.warmup(settings.model_warmup_steps)
+            loaded_settings = settings
+        if model.state_dim != len(request["positions"]):
+            parser.error(f"Model dimension {model.state_dim} differs from request {request_id}")
+        if args.dataset:
+            state, rgb = dataset_inputs(data, index, model.state_dim)
+            started = perf_counter()
+            actual = model.predict_rgb(state, rgb)
+            report["dataset_index"] = index
+        else:
+            jpeg = (diagnostics / request["jpeg"]).read_bytes()
+            started = perf_counter()
+            try:
+                actual = model.predict(request["positions"], jpeg)
+            except ValueError as exc:
+                print(json.dumps(dict(report, offline_error=str(exc))))
+                continue
+        report["offline_ms"] = (perf_counter() - started) * 1000
+        report.update(compare_actions(result.get("actions"), actual, model.state_dim, request_id, parser))
+        print(json.dumps(report, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

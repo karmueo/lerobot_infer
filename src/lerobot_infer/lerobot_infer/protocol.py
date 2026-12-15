@@ -4,7 +4,7 @@ import json
 import struct
 
 _LENGTHS = struct.Struct("!II")
-_MAX_METADATA = 16_384
+_MAX_METADATA = 32_768
 _MAX_JPEG = 16 * 1024 * 1024
 
 
