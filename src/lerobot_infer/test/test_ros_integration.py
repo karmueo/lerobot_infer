@@ -126,7 +126,7 @@ class RosGraph:
                 self.joints.publish(JointState(header=header, name=list(reversed(JOINT_NAMES)),
                                                position=list(reversed(self.positions))))
             self.image.publish(CompressedImage(header=header, format="jpeg", data=self.jpeg))
-            self.aggregate_gripper_state.publish(Dex1Opening(opening=0.75, left_feedback_epoch=4,
+            self.aggregate_gripper_state.publish(Dex1Opening(opening=1.0, left_feedback_epoch=4,
                                                              right_feedback_epoch=7))
             if self.gripper_feedback is not None:
                 self.gripper_state.publish(Dex1Opening(opening=self.gripper_feedback,
@@ -268,7 +268,7 @@ def test_t4_keyboard_start_and_stop(graph, monkeypatch):
     keyboard = KeyboardNode(reader)
     graph.executor.add_node(keyboard)
     try:
-        graph.wait(lambda: all(keyboard.clients_by_key[k].service_is_ready() for k in (b"s", b"e")))
+        graph.wait(lambda: all(keyboard.clients_by_key[k].service_is_ready() for k in (b"s", b"e", b"h")))
         assert not (node.running or node.worker.requests or graph.commands or graph.gripper)
         os.write(writer, b"s")
         graph.wait(lambda: node.pending is not None)
@@ -289,6 +289,14 @@ def test_t4_keyboard_start_and_stop(graph, monkeypatch):
         node.worker.reply([0.1] * JOINT_COUNT + [0.125])
         graph.wait(lambda: node.pending is None)
         assert node.schedule.trajectory is None and all(g.opening == 0.625 for g in graph.selected_gripper)
+        responses = []
+        monkeypatch.setattr(keyboard, "_report_response", lambda label, future: responses.append(future.result()))
+        os.write(writer, b"H")
+        graph.wait(lambda: graph.selected_gripper[-1].opening == 1.0)
+        assert graph.home_calls == 0
+        graph.gripper_feedback = 1.0
+        graph.wait(lambda: responses)
+        assert responses[0].success and graph.home_calls == 1
     finally:
         graph.executor.remove_node(keyboard)
         keyboard.destroy_node()
@@ -393,7 +401,7 @@ def test_actuation_and_home(graph):
     graph.gateway.destroy_node()
     graph.positions = [0.5] * 7
     graph.gateway = graph.create_gateway()
-    graph.wait(lambda: graph.gateway.go_home.service_is_ready() and graph.gateway.joints
+    graph.wait(lambda: graph.gateway.ready and graph.gateway.go_home.service_is_ready() and graph.gateway.joints
                and graph.gateway._fresh_gripper_feedback() is not None)
     assert graph.result(graph.call("return_home")).success
     assert graph.positions == graph.saved and graph.home_calls == 2
@@ -402,46 +410,53 @@ def test_actuation_and_home(graph):
 @pytest.mark.parametrize("graph", [True], indirect=True)
 @pytest.mark.parametrize("state_dim", [8])
 @pytest.mark.parametrize("arm_arrived, dex1_available", [(True, True), (False, True), (True, False)])
-def test_return_home_opens_dex1_after_arm_arrives(graph, arm_arrived, dex1_available):
+def test_return_home_opens_dex1_before_arm_moves(graph, arm_arrived, dex1_available):
     if not dex1_available:
         graph.robot.destroy_subscription(graph.gripper_subscription)
         graph.wait(lambda: not graph.gateway.gripper.get_subscription_count())
+        result = graph.result(graph.call("return_home"))
+        assert not result.success and "Dex1" in result.message
+        assert graph.home_calls == 0
+        return
 
     graph.home_completion = Future()
     home = graph.call("return_home")
-    graph.wait(lambda: graph.home_calls == 1)
+    graph.wait(lambda: graph.gripper)
     assert not graph.result(graph.call("set_gripper_open", True)).success
-    assert not graph.gripper
-
+    assert not graph.result(graph.call("return_home")).success
+    assert graph.home_calls == 0
+    graph.gripper_feedback = 0.99
+    graph.wait(lambda: graph.home_calls == 1)
     graph.home_completion.set_result(arm_arrived)
-    result = graph.result(home)
-    assert result.success == (arm_arrived and dex1_available)
-    if result.success:
-        graph.wait(lambda: graph.gripper)
-        assert [(message.opening, message.left_feedback_epoch, message.right_feedback_epoch)
-                for message in graph.gripper] == [(1.0, *graph.epochs)]
-    else:
-        assert not graph.gripper
-        if arm_arrived:
-            assert "Dex1" in result.message
+    assert graph.result(home).success == arm_arrived
+    assert [(message.opening, message.left_feedback_epoch, message.right_feedback_epoch)
+            for message in graph.gripper] == [(1.0, *graph.epochs)]
     assert not graph.aggregate_gripper
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
 @pytest.mark.parametrize("state_dim", [8])
-def test_return_home_drops_gripper_open_if_feedback_lost(graph):
-    graph.home_completion = Future()
+@pytest.mark.parametrize("reason", ["lost", "timeout", "estop", "reconnect"])
+def test_return_home_aborts_while_opening(graph, reason):
     home = graph.call("return_home")
-    graph.wait(lambda: graph.home_calls == 1)
-    graph.gripper_feedback = None
-    graph.wait(lambda: graph.gateway._fresh_gripper_feedback() is None)
-    graph.home_completion.set_result(True)
-    result = graph.result(home)
-    assert not result.success and "夹爪反馈" in result.message
-
-    graph.gripper_feedback = 0.25
-    graph.wait(lambda: graph.gateway._fresh_gripper_feedback() is not None)
-    assert not (graph.selected_gripper or graph.aggregate_gripper)
+    graph.wait(lambda: graph.gripper)
+    if reason == "lost":
+        graph.gripper_feedback = None
+    elif reason == "timeout":
+        graph.gateway.pose_request.deadline = time.monotonic()
+    elif reason == "reconnect":
+        graph.epochs = (5, 0)
+        graph.gripper_feedback = 1.0
+    else:
+        stop = graph.call("emergency_stop")
+        graph.wait(lambda: graph.move_stops)
+        graph.ack.publish(Bool(data=True))
+        assert graph.result(stop).success
+    assert not graph.result(home).success
+    graph.gripper_feedback = 1.0
+    graph.wait(lambda: graph.gateway.pose_request is None and graph.gateway._fresh_gripper_feedback()
+               and graph.gateway._fresh_gripper_feedback().opening == 1.0)
+    assert graph.home_calls == 0
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)
@@ -449,7 +464,8 @@ def test_return_home_drops_gripper_open_if_feedback_lost(graph):
 def test_return_home_without_model_does_not_select_a_gripper(graph):
     graph.gateway.state_dim = None
     result = graph.result(graph.call("return_home"))
-    assert result.success and "模型输入维度未就绪" in result.message
+    assert not result.success and "模型输入维度未就绪" in result.message
+    assert graph.home_calls == 0
     assert not (graph.selected_gripper or graph.aggregate_gripper)
 
 
@@ -564,7 +580,8 @@ def test_emergency_stop_preempts_running_home(graph):
     graph.home_completion.set_result(True)  # The driver's success can arrive after cancellation.
     graph.wait(lambda: graph.gateway.pose_request is None)
     assert graph.result(graph.call("clear_emergency_stop")).success
-    assert not (graph.commands or graph.gripper or graph.gateway.running)
+    assert not (graph.commands or graph.gateway.running)
+    assert [msg.opening for msg in graph.gripper] == [1.0]
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)

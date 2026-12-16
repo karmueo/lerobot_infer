@@ -1,7 +1,6 @@
 """ROS gateway for status, ACT inference, and RM75/Dex1 control."""
 
 from collections import deque
-from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from functools import partial
 import math
@@ -102,13 +101,11 @@ class DriverRequest:
     result: Future
     deadline: float
     upstream: Future | None = None
-    on_success: Callable[[], tuple[bool, str]] | None = None
+    opening_feedback: Dex1Opening | None = None
 
     def finish(self, success, message):
         if self.result.done():
             return
-        if success and self.on_success is not None:
-            success, message = self.on_success()
         self.result.set_result((success, message))
 
 
@@ -505,35 +502,70 @@ class InferNode(Node):
         if not self.control or self.estopped or self.pose_request:
             return _result(response, False, "返回初始位姿需要启用真机控制、解除推理锁定并等待其他位姿操作结束。")
         self._stop_run("return_home")
-        success, detail = await self._driver_pose(self.go_home, 125.0, on_success=self._open_gripper_after_home)
-        return _result(response, success, detail)
-
-    async def _driver_pose(self, client, timeout, *, on_success=None):
-        if self.recovery and not self._check_recovery(time.monotonic()):
-            return False, "机械臂反馈尚未稳定。"
-        if not client.service_is_ready():
-            return False, "控制器的位姿服务未就绪。"
-        if self._latest_joints(time.monotonic()) is None:
-            return False, "正在等待最新的关节反馈。"
-        upstream = client.call_async(Trigger.Request())
-        request = DriverRequest(Future(), time.monotonic() + timeout, upstream=upstream, on_success=on_success)
-        self.pose_request = request
-        return await request.result
-
-    def _open_gripper_after_home(self):
-        arrived = "机械臂已返回初始位姿。"
+        error = self._pose_error(self.go_home)
+        if error:
+            return _result(response, False, error)
         if not self.ready:
-            return True, arrived + "模型输入维度未就绪，未发送夹爪张开指令。"
+            return _result(response, False, "模型输入维度未就绪，无法确定夹爪控制范围。")
         if not self.gripper.get_subscription_count():
-            return not self.uses_gripper, arrived + "Dex1 夹爪指令订阅端未就绪。"
+            return _result(response, False, "Dex1 夹爪指令订阅端未就绪，未回位。")
         feedback = self._fresh_gripper_feedback()
         if feedback is None:
-            return False, arrived + "Dex1 夹爪反馈已过期，请在反馈恢复后重新发送张开指令。"
+            return _result(response, False, "Dex1 夹爪反馈已过期，未回位。")
         try:
             self._send_gripper_target(1.0, feedback)
         except Exception as exc:
-            return False, f"{arrived}发送夹爪全开指令失败，{exc}"
-        return True, arrived + "已发送夹爪全开指令。"
+            return _result(response, False, f"发送夹爪全开指令失败，未回位。错误详情：{exc}")
+
+        request = DriverRequest(Future(), time.monotonic() + 3.0, opening_feedback=feedback)
+        self.pose_request = request
+        success, detail = await request.result
+        return _result(response, success, "夹爪已打开，机械臂已返回初始位姿。" if success else detail)
+
+    def _pose_error(self, client):
+        if self.recovery and not self._check_recovery(time.monotonic()):
+            return "机械臂反馈尚未稳定。"
+        if not client.service_is_ready():
+            return "控制器的位姿服务未就绪。"
+        if self._latest_joints(time.monotonic()) is None:
+            return "正在等待最新的关节反馈。"
+        return None
+
+    async def _driver_pose(self, client, timeout):
+        error = self._pose_error(client)
+        if error:
+            return False, error
+        upstream = client.call_async(Trigger.Request())
+        request = DriverRequest(Future(), time.monotonic() + timeout, upstream=upstream)
+        self.pose_request = request
+        return await request.result
+
+    def _poll_gripper_open(self, request, now):
+        initial = request.opening_feedback
+        feedback = self._fresh_gripper_feedback()
+        if request.result.done() or self.estopped:
+            error = "回位已被紧急停止请求中断。"
+        elif now >= request.deadline:
+            error = "等待夹爪全开超时，未回位。"
+        elif feedback is None or (feedback.left_feedback_epoch, feedback.right_feedback_epoch) != (
+            initial.left_feedback_epoch, initial.right_feedback_epoch
+        ):
+            error = "夹爪反馈中断或设备已重新连接，未回位。"
+        elif feedback is initial or feedback.opening < 0.98:
+            return
+        else:
+            error = self._pose_error(self.go_home)
+            if not error:
+                try:
+                    request.upstream = self.go_home.call_async(Trigger.Request())
+                except Exception as exc:
+                    error = f"调用回位服务失败。错误详情：{exc}"
+                else:
+                    request.opening_feedback = None
+                    request.deadline = now + 125.0
+                    return
+        self.pose_request = None
+        request.finish(False, error)
 
     def _set_gripper_open(self, request, response):
         if not self.control or self.estopped or self.pose_request:
@@ -573,6 +605,9 @@ class InferNode(Node):
             self._expire_move_stop()
         request = self.pose_request
         if request is None:
+            return
+        if request.opening_feedback is not None:
+            self._poll_gripper_open(request, now)
             return
         if request.upstream.done():
             self.pose_request = None

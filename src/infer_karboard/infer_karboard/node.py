@@ -21,7 +21,7 @@ KEY_SERVICES = {
     b"b": ("emergency_stop", "紧急停止"),
     b"c": ("clear_emergency_stop", "解除推理锁定"),
     b"i": ("set_initial_pose", "保存初始位姿"),
-    b"h": ("return_home", "返回初始位姿"),
+    b"h": ("return_home", "先打开夹爪，再返回初始位姿（H 也可）"),
 }
 
 KEY_HELP = "\n".join([
@@ -61,6 +61,8 @@ class KeyboardNode(Node):
         if not key:
             raise EOFError
 
+        if key == b"H":
+            key = b"h"
         client = self.clients_by_key.get(key)
         if client is not None:
             self._send_request(client, KEY_SERVICES[key][1])

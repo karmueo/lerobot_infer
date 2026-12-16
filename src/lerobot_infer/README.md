@@ -320,7 +320,7 @@ ros2 run \
 | `b` | 锁定推理。实机模式请求机械臂停止，不向夹爪发送制动指令 |
 | `c` | 解除锁定并待机。实机需先收到成功回执且位姿操作结束 |
 | `i` | 实机待机时保存当前七轴初始位姿 |
-| `h` | 实机回位，到位且夹爪反馈有效时发送全开目标 |
+| `h` / `H` | 先打开夹爪，确认开度达到 98% 后再回到初始位姿 |
 | Ctrl+C | 退出键盘 |
 
 <a id="sec-4-4"></a>
@@ -930,7 +930,7 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 | `/lerobot_infer/emergency_stop` | 停止并锁定推理。真机模式发布轨迹停止指令并等待驱动回执。 | `std_srvs/srv/Trigger` |
 | `/lerobot_infer/clear_emergency_stop` | 解除推理锁定并回到待机，需再次调用开始服务。 | `std_srvs/srv/Trigger` |
 | `/lerobot_infer/set_initial_pose` | 真机待机且有新鲜反馈时，将当前七轴关节角存入控制器。 | `std_srvs/srv/Trigger` |
-| `/lerobot_infer/return_home` | 真机有新鲜关节反馈且无急停或其他位姿操作时，停止推理。控制器确认到位后，仅在夹爪反馈仍新鲜时发送全开目标。八维模型只打开所选夹爪。 | `std_srvs/srv/Trigger` |
+| `/lerobot_infer/return_home` | 真机有新鲜关节反馈且无急停或其他位姿操作时，停止推理。发送夹爪全开目标，收到开度至少 98% 的新反馈后再回位。模型未就绪、夹爪不可用或 3 秒内未确认张开时不回位。八维模型只打开所选夹爪。 | `std_srvs/srv/Trigger` |
 | `/lerobot_infer/set_gripper_open` | 真机夹爪可用时，`{data: true}` 打开，`{data: false}` 闭合。八维模型推理运行时由模型控制夹爪。 | `std_srvs/srv/SetBool` |
 
 <a id="table-28"></a>
