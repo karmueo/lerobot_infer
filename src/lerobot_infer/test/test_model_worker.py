@@ -3,9 +3,22 @@ from unittest.mock import Mock
 
 import pytest
 
-from lerobot_infer.model import ActModel
+from lerobot_infer.config import IMAGE_KEY
+from lerobot_infer.model import ActModel, _act_window_features
 from lerobot_infer.model_worker import wait_for_request
 from lerobot_infer.protocol import receive, send, window_inputs
+
+
+def test_act_window_excludes_only_auxiliary_tcp_states():
+    required = {"observation.state": Mock(type="STATE"), IMAGE_KEY: Mock(type="VISUAL")}
+    features = dict(required)
+    for name in ("actual_tcp", "target_tcp", "tcp_valid"):
+        features[f"observation.{name}"] = Mock(type="STATE")
+    assert _act_window_features(features) == required
+    assert len(features) == 5
+    for key in ("observation.actual_tcp", "observation.environment_state"):
+        with pytest.raises(ValueError, match=key):
+            _act_window_features({**features, key: Mock(type="ENV")})
 
 
 def test_history_transport_preserves_frame_boundaries():

@@ -7,6 +7,19 @@ from time import perf_counter
 from .config import ACTION_STEPS, CHUNK_SIZE, IMAGE_KEY, IMAGE_SHAPE, JOINT_COUNT, STATE_DIMS, checkpoint_dir
 
 
+def _act_window_features(features):
+    # ACT 前向只读取 observation.state 和腕部图像，但多帧检查会遍历所有声明的特征。
+    auxiliary = {"observation.actual_tcp", "observation.target_tcp", "observation.tcp_valid"}
+    required = {"observation.state", IMAGE_KEY}
+    unsupported = [
+        key for key in features.keys() - required
+        if key not in auxiliary or features[key].type != features["observation.state"].type
+    ]
+    if unsupported:
+        raise ValueError(f"Unsupported ACT observations: {sorted(unsupported)}")
+    return {key: feature for key, feature in features.items() if key in required}
+
+
 @dataclass(frozen=True)
 class ModelSettings:
     backend: str
@@ -105,6 +118,10 @@ class ActModel:
                 f"got {state_shape} and {action_shape}"
             )
         self.state_dim = state_shape[0]
+        if self.policy is not None and self.n_obs_steps > 1:
+            # 处理器按原始检查点加载，队列则只跟踪在线提供的观测。
+            config.input_features = _act_window_features(config.input_features)
+            self.policy.reset()
 
     def warmup(self, count):
         if count:
