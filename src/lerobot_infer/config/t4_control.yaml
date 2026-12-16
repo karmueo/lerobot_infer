@@ -23,7 +23,7 @@ execution_mode: timestamp
 prediction_steps: 50
 trajectory_fps: 30
 control_frequency: 30
-replan_steps: 10
+replan_steps: 16
 max_execution_steps: 50
 
 # 设备控制。启用后按小写 s 将下发运动目标
