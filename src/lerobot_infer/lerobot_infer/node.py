@@ -29,7 +29,7 @@ from .config import (
 )
 from .model import ModelSettings
 from .recording import Recorder
-from .trajectory import ActionSchedule, UpdateRejected
+from .trajectory import ActionSchedule, StartupRetry
 from .worker import Worker
 
 
@@ -618,7 +618,7 @@ class InferNode(Node):
                     raise ValueError("Invalid ACT output shape or values")
                 self.schedule.accept(pending.request_id, pending.observation_time, steps, pending.overlap_steps, now)
                 self.completed_requests += 1
-            except UpdateRejected as exc:
+            except StartupRetry as exc:
                 status, error = "discarded", str(exc)
                 self.get_logger().warning(f"Rejected request {pending.request_id}: {error}")
             except ValueError as exc:
@@ -744,7 +744,7 @@ class InferNode(Node):
             sample = self.active_sample
             self.recorder.put("tick", generation=self.generation, request_id=sample.request_id,
                               tick=now, tick_ms=self.tick_ms, remaining_ms=sample.remaining * 1000,
-                              raw=sample.raw, target=action, command=command, current=current,
+                              raw=action, target=action, command=command, current=current,
                               scale=scale, simulated=not self.control,
                               opening=gripper_target.data if gripper_target is not None else None)
         self.previous_command, self.previous_tick = command, now

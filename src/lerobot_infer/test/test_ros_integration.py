@@ -260,7 +260,7 @@ def test_t4_keyboard_start_and_stop(graph, monkeypatch):
 
     node = graph.gateway
     assert node.control and node.gripper_side == "left" and node.arm_command_mode == "canfd"
-    assert node.schedule.timestamp and node.schedule.blend == 0.1
+    assert node.schedule.timestamp
     assert node.params["velocity_limit_mode"] == "uniform" and node.output_steps == 50
     reader, writer = os.pipe()
     keyboard = KeyboardNode(reader)
@@ -283,10 +283,10 @@ def test_t4_keyboard_start_and_stop(graph, monkeypatch):
         graph.wait(lambda: node.pending is not None)
         os.write(writer, b"e")
         graph.wait(lambda: not node.running)
-        assert not node.schedule.layers
+        assert node.schedule.trajectory is None
         node.worker.reply([0.1] * JOINT_COUNT + [0.125])
         graph.wait(lambda: node.pending is None)
-        assert not node.schedule.layers and all(g.opening == 0.625 for g in graph.selected_gripper)
+        assert node.schedule.trajectory is None and all(g.opening == 0.625 for g in graph.selected_gripper)
     finally:
         graph.executor.remove_node(keyboard)
         keyboard.destroy_node()
@@ -309,7 +309,7 @@ def test_t4_joint_outage_requires_fresh_start(graph, outage):
     graph.joint_feedback = False
     lost = time.monotonic()
     graph.wait(lambda: not node.running, timeout=0.5)
-    assert node.recovery and not node.schedule.layers and node.previous_command is None
+    assert node.recovery and node.schedule.trajectory is None and node.previous_command is None
     node.worker.reply([0.2] * JOINT_COUNT + [0.95])
     graph.wait(lambda: node.pending is None)
     assert not graph.result(graph.call("start_inference")).success
@@ -732,7 +732,7 @@ def test_timestamp_prediction_diagnostics(graph, state_dim):
     node.worker.outbox.put(dict(request, kind="actions", actions=[[0.01 * i] * state_dim for i in range(50)]))
     graph.wait(lambda: len(graph.predictions) >= 2)
     assert graph.result(graph.call("stop_inference")).success
-    assert not node.schedule.layers
+    assert node.schedule.trajectory is None
     node.recorder.close()
     events = [json.loads(line) for line in (node.recorder.path / "diagnostics/events.jsonl").read_text().splitlines()]
     ticks = [e for e in events if e["kind"] == "tick"]
@@ -754,7 +754,7 @@ def test_timestamp_clock_jump_stops_and_invalidates_pending(graph):
     graph.wait(lambda: not node.running)
     node.worker.reply([0.1] * 7)
     graph.wait(lambda: node.pending is None)
-    assert not node.schedule.layers and not graph.predictions
+    assert node.schedule.trajectory is None and not graph.predictions
 
 
 @pytest.mark.parametrize("graph", [True], indirect=True)

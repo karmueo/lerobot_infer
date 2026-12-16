@@ -24,9 +24,6 @@ PARAMETERS = {
     "control_frequency": 30,
     "replan_steps": 5,
     "max_execution_steps": 21,
-    "trajectory_blend_enabled": False,
-    "trajectory_blend_duration_s": 0.10,
-    "max_update_delta_rad": 0.20,
     "velocity_limit_mode": "per_joint",
     "worker_python": f"{_ROOT}/.venv/bin/python",
     "record_enabled": False,
@@ -120,12 +117,6 @@ def validate_execution(params):
         raise ValueError("Warmup count must be nonnegative")
     if params["execution_mode"] == "timestamp" and params["backend"] != "torch":
         raise ValueError("Timestamp scheduling requires full PyTorch chunks")
-    if params["trajectory_blend_enabled"] and params["execution_mode"] != "timestamp":
-        raise ValueError("Blending requires timestamp scheduling")
-    for key in ("trajectory_blend_duration_s", "max_update_delta_rad"):
-        if not math.isfinite(params[key]) or params[key] <= 0:
-            raise ValueError(f"{key} must be finite and positive")
-
     if params["gripper_motor_id"] not in (0, 1):
         raise ValueError("gripper_motor_id must be 1 (left) or 0 (right)")
     if params["arm_command_mode"] not in ("movej", "canfd"):

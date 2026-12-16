@@ -6,11 +6,11 @@ import pytest
 
 from lerobot_infer.config import PARAMETERS, PERIOD, load_config, validate_execution
 from lerobot_infer.protocol import receive, send
-from lerobot_infer.trajectory import ActionSchedule, PredictedTrajectory, UpdateRejected
+from lerobot_infer.trajectory import ActionSchedule, PredictedTrajectory, StartupRetry
 
 
 def schedule(**params):
-    config = dict(PARAMETERS, execution_mode="timestamp", trajectory_blend_enabled=True)
+    config = dict(PARAMETERS, checkpoint_path="fake-model", execution_mode="timestamp")
     config.update(params)
     validate_execution(config)
     return ActionSchedule(config)
@@ -30,18 +30,21 @@ def test_time_grid_and_horizon():
     assert t.sample(t.end + 1e-6) is None
 
 
-def test_blend_keeps_gripper_and_accepts_update_during_transition():
+def test_new_trajectory_replaces_arm_and_gripper_at_current_time():
     buf = schedule()
-    buf.accept(1, 0.0, block(0), 0, 0.1)
-    buf.accept(2, 0.1, block(0.1, 0.5), 0, 0.2)
-    assert buf.sample(0.2).action == [0] * 7 + [0.5]
-    assert buf.sample(0.25).action == pytest.approx([0.05] * 7 + [0.5])
-    buf.accept(3, 0.2, block(0.15, 0.2), 0, 0.25)
-    assert buf.sample(0.25).action == pytest.approx([0.05] * 7 + [0.2])
-    assert buf.sample(0.36).action == [0.15] * 7 + [0.2]
-    assert len(buf.layers) == 1
+    buf.accept(1, 0, block(0), 0, 0.1)
+    buf.requested()
+    steps = [[0.5 + i / 100] * 7 + [0.25] for i in range(50)]
+    buf.accept(2, 0.1, steps, 0, 0.25)
+    sample = buf.sample(0.25)
+    assert sample.request_id == 2 and not buf.due
+    assert sample.action == pytest.approx([0.535] * 7 + [0.25])
+    buf.accept(3, 0.3, block(-0.5, 0.75), 0, 0.31)
+    assert buf.sample(0.31) is None
+    assert buf.sample(0.3 + PERIOD).action == [-0.5] * 7 + [0.75]
+    assert buf.sample(0.9).request_id == 3
     buf.clear()
-    assert buf.sample(0.4) is None and buf.due
+    assert buf.sample(0.95) is None and buf.due
 
 
 @pytest.mark.parametrize("delay", [3, 9, "random"])
@@ -65,18 +68,16 @@ def test_single_request_and_no_gaps_under_jitter(delay):
             pending = (tick + (rng.randint(3, 9) if delay == "random" else delay), now - 0.025)
 
 
-def test_rejects_late_order_limits_and_jump():
+def test_rejects_expired_unordered_and_out_of_bounds_trajectories():
     buf = schedule()
     buf.accept(1, 0, block(0), 0, 0.1)
-    for stamp, q in [(0, 0), (-0.1, 0), (0.1, 3.2), (0.1, 0.5)]:
+    for stamp, q in [(0, 0), (-0.1, 0), (0.1, 3.2)]:
         with pytest.raises(ValueError):
             buf.accept(2, stamp, block(q), 0, 0.2)
     with pytest.raises(ValueError, match="expired"):
         buf.accept(3, 0.1, block(0), 0, 1)
     with pytest.raises(ValueError, match="exhausted"):
         buf.sample(0.8)
-    with pytest.raises(ValueError, match="overlap"):
-        buf.accept(4, 0.8, block(0), 0, 0.9)
 
 
 def test_profile_and_protocol():
@@ -93,23 +94,12 @@ def test_profile_and_protocol():
     assert receive(stream) == (meta, b"")
 
 
-def test_outlier_triggers_replan_without_extending_deadline():
-    buf = schedule()
-    buf.accept(1, 0, block(0), 0, 0.1)
-    buf.requested()
-    with pytest.raises(UpdateRejected):
-        buf.accept(2, 0.2, block(0.3), 0, 0.3)
-    assert buf.due and buf.sample(0.31).request_id == 1
-    with pytest.raises(ValueError, match="exhausted"):
-        buf.sample(0.71)
-
-
 @pytest.mark.parametrize("first_age, second_age", [(0.50293, 0.33584), (0.49254, 0.32443)])
 def test_cold_start_replans_before_moving(first_age, second_age):
     # Observed ages at polling in the two 2026-12-14 hardware runs.
     buf = schedule()
     buf.requested()
-    with pytest.raises(UpdateRejected, match="startup coverage"):
+    with pytest.raises(StartupRetry, match="startup coverage"):
         buf.accept(1, 0, block(0.4), 0, first_age)
     assert not buf.started and buf.due and buf.sample(first_age) is None
     buf.requested()
@@ -126,33 +116,15 @@ def test_cold_start_replans_before_moving(first_age, second_age):
 def test_startup_retry_is_bounded_and_cleared_on_stop():
     buf = schedule()
     for _ in range(2):
-        with pytest.raises(UpdateRejected):
+        with pytest.raises(StartupRetry):
             buf.accept(1, 0, block(0), 0, 0.5)
         with pytest.raises(ValueError, match="stopped before first command") as exc:
             buf.accept(2, 0.5, block(0), 0, 0.9)
-        assert not isinstance(exc.value, UpdateRejected)
+        assert not isinstance(exc.value, StartupRetry)
         assert buf.sample(0.9) is None and not buf.started
         buf.clear()
     buf.accept(1, 0, block(0), 0, 0.35)
     assert buf.sample(0.35).request_id == 1
-    # After motion begins, only the actual overlap determines update validity.
+    # The startup reserve does not apply to subsequent predictions.
     buf.accept(2, 0.2, block(0.1), 0, 0.6)
     assert buf.sample(0.6).request_id == 2
-
-
-@pytest.mark.parametrize("peak_in_new", [True, False])
-def test_update_checks_both_trajectory_grids_between_ticks(peak_in_new):
-    buf = schedule()
-    old, new = block(0), block(0)
-    # The peak falls halfway between two probes anchored to the reply time.
-    if peak_in_new:
-        new[4][0] = 0.36
-        now = 0.11 + 4.5 * PERIOD
-    else:
-        old[7][0] = 0.36
-        now = 7.5 * PERIOD
-    buf.accept(1, 0, old, 0, 0.1)
-    buf.requested()
-    with pytest.raises(UpdateRejected):
-        buf.accept(2, 0.11, new, 0, now)
-    assert buf.due and buf.sample(now).request_id == 1

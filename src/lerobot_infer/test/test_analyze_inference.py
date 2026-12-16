@@ -43,13 +43,14 @@ def test_replay_does_not_join_episodes_or_hide_peaks():
     block = [[0.0] * 7] * 50
     rows = [
         {"episode": episode, "frame": f, "request_id": f + 1, "positions": block[0],
-         "actions": [[episode * 0.1 + f / 1000] * 7] * 50, "labels": block[:30 - f]}
+         "actions": [[episode * 0.1 + f / 20] * 7] * 50, "labels": block[:30 - f]}
         for episode in (1, 2) for f in range(0, 30, 5)
     ]
-    params = dict(PARAMETERS, execution_mode="timestamp", trajectory_blend_enabled=True)
+    params = dict(PARAMETERS, execution_mode="timestamp")
     report = summarize(list(simulate(rows, params, [130])))
     assert report["gaps"] == 0 and not report["stops"]
-    assert report["switch_rad"]["max"] == pytest.approx(0)
-    assert 0 < report["chunk_peak_rad"]["max"] < 0.005
+    assert report["switch_rad"]["max"] == pytest.approx(0.25)
+    assert report["chunk_peak_rad"]["max"] == pytest.approx(0.25)
+    assert report["limited_ticks"] > 0
     assert report["velocity_fraction"]["max"] <= 0.25 + 1e-10
     assert report["reference_mae_rad"] > 0

@@ -17,16 +17,13 @@ gripper_action_source: future_state
 action_offset_steps: 1
 gripper_motor_id: 1
 
-# 轨迹调度与融合。执行窗口从观测时间开始计算
+# 轨迹调度。执行窗口从观测时间开始计算
 execution_mode: timestamp
 prediction_steps: 50
 trajectory_fps: 30
 control_frequency: 30
 replan_steps: 24
 max_execution_steps: 50
-trajectory_blend_enabled: true
-trajectory_blend_duration_s: 0.1
-max_update_delta_rad: 0.2
 
 # 设备控制。启用后按小写 s 将下发运动目标
 control_enabled: true

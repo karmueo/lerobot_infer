@@ -11,7 +11,7 @@ import numpy as np
 
 from .arm_controller import limit_command
 from .config import JOINT_COUNT, JOINT_SPEEDS, PERIOD, load_config
-from .trajectory import ActionSchedule, UpdateRejected
+from .trajectory import ActionSchedule, StartupRetry
 
 
 def percentiles(values):
@@ -141,7 +141,7 @@ def simulate(rows, params, delays):
                     pending = None
                     try:
                         schedule.accept(item["request_id"], item["frame"] * PERIOD, item["actions"], overlap, now)
-                    except UpdateRejected as exc:
+                    except StartupRetry as exc:
                         yield {"kind": "result", "status": "discarded", "generation": episode, "error": str(exc)}
                 sample = schedule.sample(now)
                 if sample:

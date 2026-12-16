@@ -56,5 +56,5 @@ def test_changes_take_effect_without_rebuild(tmp_path, monkeypatch):
         path.write_text(yaml.safe_dump(params))
         schedule = ActionSchedule(load_config(path))
         schedule.accept(1, 0, [[0.0] * 8] * 50, 0, 0.1)
-        assert schedule.layers[0][0].end == pytest.approx(horizon / 30)
+        assert schedule.trajectory.end == pytest.approx(horizon / 30)
         assert load_config("~/custom.yaml") == params
