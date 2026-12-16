@@ -1,5 +1,4 @@
 from io import BytesIO
-from pathlib import Path
 import random
 
 import pytest
@@ -80,8 +79,8 @@ def test_rejects_expired_unordered_and_out_of_bounds_trajectories():
         buf.sample(0.8)
 
 
-def test_profile_and_protocol():
-    p = load_config(Path(__file__).parents[1] / "config/t4_control.yaml")
+def test_profile_and_protocol(control_yaml):
+    p = load_config(control_yaml)
     validate_execution(p)
     with pytest.raises(ValueError):
         schedule(backend="tensorrt")

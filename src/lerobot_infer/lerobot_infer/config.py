@@ -1,13 +1,12 @@
 import math
 from pathlib import Path
 
-_RUN = "act_rm75b_joints_20261207_144605_597387410"
 _ROOT = "/home/scl/work/lerobot"
 
 PARAMETERS = {
     "backend": "torch",
-    "checkpoint_path": f"{_ROOT}/outputs/train/{_RUN}/checkpoints",
-    "export_path": f"{_ROOT}/outputs/export/{_RUN}/030000",
+    "checkpoint_path": "",
+    "export_path": "",
     "trt_precision": "fp32",
     "device": "cuda:0",
     "torch_precision": "fp32",

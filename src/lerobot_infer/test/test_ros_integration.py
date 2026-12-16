@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from queue import Queue
 import time
+from types import SimpleNamespace
 
 import pytest
 import rclpy
@@ -31,7 +32,7 @@ class FakeWorker:
         self.process = self
         self.outbox = Queue()
         self.steps = steps
-        self.outbox.put({"kind": "ready", "state_dim": state_dim, "steps": self.steps})
+        self.outbox.put({"kind": "ready", "state_dim": state_dim, "steps": self.steps, "n_obs_steps": 1})
         self.requests = []
 
     def poll(self):
@@ -217,20 +218,21 @@ def launch_params(filename=None, *extra):
     return launch["_parameters"](context)
 
 
-def test_launch_requires_only_config(monkeypatch, tmp_path):
+def test_launch_requires_only_config(monkeypatch, tmp_path, control_yaml):
     monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path))
     with pytest.raises(RuntimeError, match="config"):
         launch_params()
     for arg in ("experiment:=T4", "control_enabled:=false", "checkpoint_path:=x", "config:=other.yaml", "typo:=1"):
         with pytest.raises(ValueError, match="config"):
-            launch_params("t4_control.yaml", arg)
-    params = launch_params("t4_control.yaml")
+            launch_params(control_yaml, arg)
+    params = launch_params(control_yaml)
     assert params["config_path"].endswith("/t4_control.yaml")
     assert params["execution_mode"] == "timestamp"
 
 
 @pytest.fixture
-def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording, motor_id):
+def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording, motor_id, control_yaml):
+    monkeypatch.setitem(PARAMETERS, "checkpoint_path", "fake-model")
     monkeypatch.setitem(PARAMETERS, "gripper_motor_id", motor_id)
     monkeypatch.setenv("ROS_DOMAIN_ID", "107")
     monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
@@ -240,7 +242,7 @@ def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording
     try:
         if request.param == "t4_control.yaml":
             monkeypatch.chdir(tmp_path)
-            params = dict(launch_params("t4_control.yaml"), control_enabled=True)
+            params = dict(launch_params(control_yaml), control_enabled=True)
         else:
             params = dict(control_enabled=request.param, arm_command_mode=arm_command_mode,
                           gripper_motor_id=motor_id, emergency_ack_timeout_s=0.18)
@@ -740,6 +742,101 @@ def test_timestamp_prediction_diagnostics(graph, state_dim):
     assert ticks[0]["remaining_ms"] > ticks[1]["remaining_ms"]
     assert not (graph.commands or graph.gripper or graph.move_stops)
     assert graph.robot.count_publishers("/rm_driver/movej_canfd_cmd") == 0
+
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_camera_rejects_bad_timestamps_and_recovers(graph, monkeypatch):
+    node = graph.gateway
+    node.image = None
+    now = 100_000_000_000
+    clock = SimpleNamespace(now=lambda: rclpy.time.Time(nanoseconds=now))
+    monkeypatch.setattr(node, "get_clock", lambda: clock)
+
+    def send_image(stamp):
+        header = Header(stamp=rclpy.time.Time(nanoseconds=stamp).to_msg())
+        node._on_image(CompressedImage(header=header, data=b"jpeg"))
+
+    send_image(now - 300_000_000)
+    assert node.image is None
+    send_image(now)
+    send_image(now + 3600_000_000_000)
+    assert node.image[0] == now
+    now += 33_000_000
+    send_image(now)
+    assert node.image[0] == now
+    now -= 10_000_000_000
+    send_image(now)
+    assert node.image[0] == now
+
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+@pytest.mark.parametrize("steps", [2, 3])
+def test_camera_history_at_replan_and_after_gap(graph, steps, monkeypatch):
+    """在独立 ROS 图上按确定的 30 Hz 时间戳驱动图像，重规划之间仍采集状态。"""
+    from lerobot_infer import node as gateway
+    from lerobot_infer.trajectory import ActionSchedule
+
+    node = graph.gateway
+    node.schedule = ActionSchedule(dict(PARAMETERS, execution_mode="timestamp",
+                                        replan_steps=24, max_execution_steps=50))
+    node.params["gripper_action_source"] = "future_state"
+    node.worker.steps = 50
+    node.worker.outbox.put(dict(kind="ready", steps=50, state_dim=8, n_obs_steps=steps))
+    node._poll_worker(time.monotonic())
+    node.joints.clear()
+    node.selected_gripper_states.clear()
+    node.image = None
+    stamp = 1_000_000_000
+    clock = SimpleNamespace(now=lambda: rclpy.time.Time(nanoseconds=stamp))
+    monkeypatch.setattr(node, "get_clock", lambda: clock)
+    monkeypatch.setattr(gateway, "time", SimpleNamespace(monotonic=lambda: stamp / 1e9))
+
+    def frame(i, image=True):
+        nonlocal stamp
+        stamp = 1_000_000_000 + round(i * 1e9 / 30)
+        header = Header(stamp=clock.now().to_msg())
+        node._on_joints(JointState(header=header, name=list(JOINT_NAMES), position=[i / 100] * 7))
+        node._on_gripper_state(node.selected_gripper_states, Dex1Opening(opening=i / 100, left_feedback_epoch=1))
+        if image:
+            node._on_image(CompressedImage(header=header, data=bytes([i])))
+            node._on_image(CompressedImage(header=header, data=b"duplicate"))
+
+    frame(0)
+    assert node._start_inference(None, Trigger.Response()).success
+    node._tick()
+    first = node.worker.requests[0]
+    assert [f["stamp_ns"] for f in first["history"]] == [first["stamp_ns"]] * (steps - 1)
+    for i in range(1, 25):
+        frame(i)
+        if i == 8:
+            node.worker.reply([0.] * 8)
+        node._tick()
+    assert len(node.worker.requests) == 2
+    current = node.worker.requests[-1]
+    assert current["stamp_ns"] == stamp
+    assert current["positions"] == pytest.approx([0.24] * 8)
+    for i, f in enumerate(current["history"], 25 - steps):
+        assert f["jpeg"] == bytes([i])
+        assert f["positions"] == pytest.approx([i / 100] * 8)
+    node.worker.reply([0.] * 8)
+    frame(25, image=False)
+    node._tick()
+    node.schedule.ticks_until_request = 0
+    for i in range(26, 26 + steps):
+        frame(i)
+        node._tick()
+        assert len(node.worker.requests) == (3 if i == 25 + steps else 2)
+    assert node.worker.requests[-1]["history"][0]["jpeg"] == bytes([26])
+    node._stop_run()
+    assert not node.history
+    node.worker.reply([0.] * 8)
+    node._tick()
+    frame(26 + steps)
+    assert node._start_inference(None, Trigger.Response()).success
+    node._tick()
+    assert all(f["stamp_ns"] == stamp for f in node.worker.requests[-1]["history"])
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)

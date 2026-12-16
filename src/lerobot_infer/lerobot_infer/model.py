@@ -25,7 +25,7 @@ class ActModel:
         import cv2
         import numpy as np
         import torch
-        from lerobot.export.package import load_manifest, load_policy, load_processors, processor_assets
+        from lerobot.export.package import load_manifest, load_policy, load_processors, processor_assets, read_json
         from lerobot.policies.act.configuration_act import ACTConfig
 
         self.cv2, self.np, self.torch = cv2, np, torch
@@ -47,8 +47,12 @@ class ActModel:
             from lerobot.export.backends import TensorRTSession
             from lerobot.export.runtime import ExportedACT
 
+            if not settings.export_path.strip():
+                raise ValueError("export_path cannot be empty")
             root = Path(settings.export_path).expanduser()
             manifest = load_manifest(root)
+            if read_json(root / "assets/config.json").get("n_obs_steps", 1) != 1:
+                raise ValueError("TensorRT requires n_obs_steps=1")
             if (
                 manifest.get("policy_type") != "act"
                 or manifest.get("image_features") != [IMAGE_KEY]
@@ -67,7 +71,13 @@ class ActModel:
             self.exported = ExportedACT(root, session, settings.device, manifest)
             config = self.exported.config
         elif settings.backend == "torch":
+            if not settings.checkpoint_path.strip():
+                raise ValueError("checkpoint_path cannot be empty")
             root = checkpoint_dir(Path(settings.checkpoint_path).expanduser())
+            # 在配置反序列化前拒绝会被转换为整数的非法值，旧模型默认为单帧。
+            steps = read_json(root / "config.json").get("n_obs_steps", 1)
+            if type(steps) is not int or steps < 1:
+                raise ValueError("n_obs_steps must be a positive integer")
             self.policy = load_policy(root, settings.device)
             config = self.policy.config
             self.pre, self.post = load_processors(root, config, settings.device)
@@ -77,14 +87,14 @@ class ActModel:
         self.model_path = str(root.resolve())
         if (
             not isinstance(config, ACTConfig)
-            or config.n_obs_steps != 1
             or config.n_action_steps != ACTION_STEPS
             or config.chunk_size != CHUNK_SIZE
             or config.temporal_ensemble_coeff is not None
             or list(config.image_features) != [IMAGE_KEY]
             or config.image_features[IMAGE_KEY].shape != IMAGE_SHAPE
         ):
-            raise ValueError("Expected single-frame RM75 ACT with a 1920x1080 right-wrist image")
+            raise ValueError("Expected RM75 ACT with a 1920x1080 right-wrist image")
+        self.n_obs_steps = config.n_obs_steps
 
         state_shape = getattr(config.robot_state_feature, "shape", ())
         action_shape = getattr(config.action_feature, "shape", ())
@@ -102,8 +112,11 @@ class ActModel:
             ok, jpeg = self.cv2.imencode(".jpg", image)
             if not ok:
                 raise RuntimeError("Could not encode warmup observation")
+            state, data = [0.0] * self.state_dim, jpeg.tobytes()
+            if self.n_obs_steps > 1:
+                state, data = [state] * self.n_obs_steps, [data] * self.n_obs_steps
             for _ in range(count):
-                self.predict([0.0] * self.state_dim, jpeg.tobytes())
+                self.predict(state, data)
 
     def _select_cuda(self, device):
         cuda = self.torch.cuda
@@ -115,31 +128,44 @@ class ActModel:
     def predict(self, positions, jpeg):
         cv2, np = self.cv2, self.np
         started = perf_counter()
-        image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None or image.shape != (IMAGE_SHAPE[1], IMAGE_SHAPE[2], 3):
-            raise ValueError("Expected a decodable 1920x1080 JPEG")
-        decoded = perf_counter()
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        converted = perf_counter()
-        result = self.predict_rgb(positions, rgb)
+        frames = [jpeg] if self.n_obs_steps == 1 else jpeg
+        if not isinstance(frames, (list, tuple)) or len(frames) != self.n_obs_steps:
+            raise ValueError(f"Expected {self.n_obs_steps} JPEG frames")
+        # 逐帧写入连续 RGB 窗口，避免在张量转换时仍持有全部 BGR 图像。
+        shape = (*IMAGE_SHAPE[1:], 3)
+        rgb = np.empty((self.n_obs_steps, *shape), dtype=np.uint8)
+        decode_time = 0.0
+        for frame, dst in zip(frames, rgb):
+            if not isinstance(frame, bytes) or not frame:
+                raise ValueError("Expected nonempty JPEG bytes")
+            before_decode = perf_counter()
+            image = cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
+            decode_time += perf_counter() - before_decode
+            if image is None or image.shape != shape:
+                raise ValueError("Expected a decodable 1920x1080 JPEG")
+            cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=dst)
+            del image
+        rgb_time = perf_counter() - started - decode_time
+        result = self.predict_rgb(positions, rgb[0] if self.n_obs_steps == 1 else rgb)
         if self.profile:
-            self.timings.update(jpeg_ms=(decoded - started) * 1000, rgb_ms=(converted - decoded) * 1000)
+            self.timings.update(jpeg_ms=decode_time * 1000, rgb_ms=rgb_time * 1000)
         return result
 
     def predict_rgb(self, state, rgb):
-        """Run inference on a decoded HWC uint8 RGB frame."""
+        """单帧使用 HWC，多帧使用从旧到新的 THWC，始终显式传入完整窗口。"""
         np, torch = self.np, self.torch
         state = np.asarray(state, dtype=np.float32)
-        if state.shape != (self.state_dim,) or not np.isfinite(state).all():
-            raise ValueError(f"Expected {self.state_dim} finite state values")
-        if self.state_dim > JOINT_COUNT and not 0.0 <= state[-1] <= 1.0:
+        prefix = () if self.n_obs_steps == 1 else (self.n_obs_steps,)
+        if state.shape != (*prefix, self.state_dim) or not np.isfinite(state).all():
+            raise ValueError(f"Expected finite states with shape {(*prefix, self.state_dim)}")
+        if self.state_dim > JOINT_COUNT and ((state[..., -1] < 0) | (state[..., -1] > 1)).any():
             raise ValueError("Expected right gripper opening in [0, 1]")
-        if rgb.shape != (*IMAGE_SHAPE[1:], 3) or rgb.dtype != np.uint8:
+        if rgb.shape != (*prefix, *IMAGE_SHAPE[1:], 3) or rgb.dtype != np.uint8:
             raise ValueError("Unexpected decoded observation shape or pixel type")
         started = perf_counter()
         raw = {
             "observation.state": torch.from_numpy(state).unsqueeze(0),
-            IMAGE_KEY: torch.from_numpy(rgb).permute(2, 0, 1).to(torch.float32).div_(255).unsqueeze(0),
+            IMAGE_KEY: torch.from_numpy(rgb).movedim(-1, -3).to(torch.float32).div_(255).unsqueeze(0),
         }
         self.timings = {}
         cuda = self.device.type == "cuda"

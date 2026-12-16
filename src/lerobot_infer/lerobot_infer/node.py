@@ -44,11 +44,12 @@ def _stamp(message):
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
+def _fresh_stamp(stamp, ros_now):
+    return -SYNC_SLOP_NS <= ros_now - stamp <= FEEDBACK_AGE * 1_000_000_000
+
+
 def _fresh_sample(stamp, received, now, ros_now):
-    return (
-        now - received <= FEEDBACK_AGE
-        and -SYNC_SLOP_NS <= ros_now - stamp <= FEEDBACK_AGE * 1_000_000_000
-    )
+    return now - received <= FEEDBACK_AGE and _fresh_stamp(stamp, ros_now)
 
 
 def _closest_feedback(samples, image_stamp, now, ros_now, offsets=None):
@@ -141,6 +142,7 @@ class InferNode(Node):
         self.aggregate_gripper_states = deque(maxlen=16)
         self.selected_gripper_states = deque(maxlen=16)
         self.image = None
+        self.history = deque(maxlen=0)
         self.running = self.estopped = self.stop_confirmed = self.ack_ambiguous = False
         self.recovery = None
         self.state_dim = None
@@ -219,6 +221,11 @@ class InferNode(Node):
         return self.state_dim is not None
 
     @property
+    def n_obs_steps(self):
+        """当前相机帧单独保存，历史队列只保留它之前的帧。"""
+        return self.history.maxlen + 1
+
+    @property
     def uses_gripper(self):
         return self.state_dim == JOINT_COUNT + 1
 
@@ -259,12 +266,35 @@ class InferNode(Node):
 
     def _on_image(self, msg):
         stamp = _stamp(msg)
-        if stamp > 0 and msg.data:
-            self.image = (stamp, time.monotonic(), msg)
+        if stamp <= 0 or not msg.data:
+            return
+        ros_now = self.get_clock().now().nanoseconds
+        if not _fresh_stamp(stamp, ros_now):
+            return
+        if self.image is not None and stamp <= self.image[0]:
+            # 待机时 ROS 时钟可能回拨，旧时钟的缓存不能阻止新帧进入。
+            if self.running or _fresh_stamp(self.image[0], ros_now):
+                return
+        now = time.monotonic()
+        if self.running and self.n_obs_steps > 1 and self.used_image_stamp:
+            self._update_history(stamp, now)
+        self.image = (stamp, now, msg)
 
-            if self.recorder and self.running and self.control and not self.recorder.finished.is_set():
-                self._flush_record_image()
-                self.record_image = (stamp, bytes(msg.data))
+        if self.recorder and self.running and self.control and not self.recorder.finished.is_set():
+            self._flush_record_image()
+            self.record_image = (stamp, bytes(msg.data))
+
+    def _update_history(self, next_stamp, now):
+        """后一帧到达时对齐前一帧，等待期间收到的反馈也可参与匹配。"""
+        previous = self._observation(now)
+        if previous is None or next_stamp - previous[0] > SYNC_SLOP_NS:
+            self.history.clear()
+            return
+        stamp, image, positions = previous
+        # 回合首帧已经补齐，避免用稍后收到的反馈改写同一时间戳的状态。
+        if self.history and self.history[-1]["stamp_ns"] == stamp:
+            return
+        self.history.append({"stamp_ns": stamp, "positions": positions, "jpeg": bytes(image.data)})
 
     def _record_opening(self, opening):
         if not self.uses_gripper and 0 <= opening <= 1:
@@ -321,6 +351,7 @@ class InferNode(Node):
         self.generation += 1
         self.running = False
         self.used_image_stamp = 0
+        self.history.clear()
         self.schedule.clear()
         self.last_tick = self.clock_offset = None
         self.previous_command = self.previous_tick = None
@@ -403,7 +434,8 @@ class InferNode(Node):
         if self.recorder:
             self.recorder.put("start", generation=self.generation, settings=self.record_settings,
                               config_path=self.config_path,
-                              state_dim=self.state_dim, control=self.control, arm_mode=self.arm_command_mode,
+                              state_dim=self.state_dim, n_obs_steps=self.n_obs_steps,
+                              control=self.control, arm_mode=self.arm_command_mode,
                               params={**self.params, **self.record_settings})
         if not self.control:
             return _result(response, True, "已开始推理，仅发布预测。")
@@ -576,6 +608,11 @@ class InferNode(Node):
                 if state_dim not in STATE_DIMS:
                     self._worker_failed(f"Unsupported model state dimension: {state_dim}")
                     return
+                n_obs_steps = message.get("n_obs_steps")
+                if type(n_obs_steps) is not int or n_obs_steps < 1:
+                    self._worker_failed(f"Invalid n_obs_steps: {n_obs_steps}")
+                    return
+                self.history = deque(maxlen=n_obs_steps - 1)
                 self.output_steps = message.get("steps", ACTION_STEPS)
                 if (self.output_steps not in (ACTION_STEPS, CHUNK_SIZE)
                         or self.schedule.timestamp and self.output_steps != CHUNK_SIZE):
@@ -593,7 +630,7 @@ class InferNode(Node):
                         Float32, "/motion_control/gripper_command", lambda msg: self._record_opening(msg.data), 10
                     )
                 self.get_logger().info(
-                    f"Model ready ({self.output_steps} × {state_dim}), "
+                    f"Model ready ({self.output_steps} × {state_dim}), n_obs_steps={n_obs_steps}, "
                     f"parameters={dict(self.params, **self.record_settings)}"
                 )
                 if self.control:
@@ -699,6 +736,13 @@ class InferNode(Node):
             return
         if stamp <= self.used_image_stamp:
             return
+        # 只在回合首个请求左侧补齐。中途断帧后须等连续窗口恢复，不延长原轨迹。
+        if self.used_image_stamp and len(self.history) < self.history.maxlen:
+            return
+        jpeg = bytes(image.data)
+        if not self.used_image_stamp and self.history.maxlen:
+            first = dict(stamp_ns=stamp, positions=positions, jpeg=jpeg)
+            self.history.extend([first] * self.history.maxlen)
         self.request_id += 1
         age = (ros_now - stamp) * 1e-9
         observed = stamp * 1e-9 - self.clock_offset
@@ -706,11 +750,13 @@ class InferNode(Node):
                                 self.schedule.requested(), observed, now)
         self.pending = pending
         self.used_image_stamp = stamp
-        jpeg = bytes(image.data)
-        metadata = {"request_id": pending.request_id, "generation": pending.generation, "positions": positions}
+        metadata = dict(request_id=pending.request_id, generation=pending.generation,
+                        stamp_ns=stamp, positions=positions)
+        if self.history:
+            metadata["history"] = list(self.history)
         self.worker.submit(metadata, jpeg)
         if self.recorder:
-            self.recorder.put("request", jpeg, **metadata, stamp_ns=stamp, overlap_steps=pending.overlap_steps,
+            self.recorder.put("request", jpeg, **metadata, overlap_steps=pending.overlap_steps,
                               submitted=now, observed=observed, age_ms=age * 1000,
                               feedback_offsets_ns=self.feedback_offsets)
 

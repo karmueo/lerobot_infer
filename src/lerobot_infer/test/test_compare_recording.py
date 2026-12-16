@@ -55,6 +55,7 @@ def test_compare_recording_dataset_frame_preserves_rgb(tmp_path, monkeypatch, ca
         """验证送入预测器的帧，并提供固定输出。"""
 
         state_dim = 8
+        n_obs_steps = 1
 
         def __init__(self, settings):
             """保留模拟入口的构造方式。"""
@@ -97,6 +98,7 @@ def test_compare_original_jpeg_does_not_read_raw(tmp_path, monkeypatch, capsys, 
 
     class Model:
         state_dim = 8
+        n_obs_steps = 1
 
         def predict(self, positions, image):
             assert positions == [0.0] * 8
@@ -123,12 +125,84 @@ def test_compare_legacy_ten_step_recording(tmp_path, monkeypatch, capsys):
         {"kind": "result", "generation": 1, "request_id": 1, "status": "actions", "actions": [[0.] * 8] * 10},
     ]
     (diagnostics / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-    model = SimpleNamespace(state_dim=8, predict=lambda *_: [[0.] * 8] * 10 + [[1.] * 8] * 40)
+    model = SimpleNamespace(state_dim=8, n_obs_steps=1, predict=lambda *_: [[0.] * 8] * 10 + [[1.] * 8] * 40)
     monkeypatch.setattr(compare_recording, "ActModel", lambda _: model)
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path)])
     compare_recording.main()
     report = json.loads(capsys.readouterr().out)
     assert report["compared_steps"] == 10 and report["max_rad"] == report["gripper_max_abs"] == 0
+
+
+@pytest.mark.parametrize("history, expected", [
+    ([20], [6, 7]),
+    ([10, 20], [5, 6, 7]),
+    ([30, 30], [7, 7, 7]),
+    ([15], None),  # 缺帧
+    ([5], None),   # 跨回合
+    ([40], None),  # 晚于当前帧
+])
+def test_dataset_window_replay(tmp_path, monkeypatch, capsys, history, expected):
+    settings = dict(backend="torch", checkpoint_path="test", export_path="", trt_precision="", device="cpu")
+    request = dict(kind="request", generation=1, request_id=1, stamp_ns=30, positions=[0.] * 7,
+                   jpeg="current.jpg", overlap_steps=0, history=[{"stamp_ns": t} for t in history])
+    events = [dict(kind="start", generation=1, settings=settings), request]
+    mapping = {(1, 5): (0, 0), (1, 10): (1, 0), (1, 20): (1, 1), (1, 30): (1, 2), (1, 40): (1, 3)}
+    data = SimpleNamespace(meta=SimpleNamespace(episodes={1: {"dataset_from_index": 5, "dataset_to_index": 9}}))
+    reads = []
+
+    def dataset_inputs(data, index, state_dim):
+        reads.append(index)
+        return np.full(state_dim, index), np.full((2, 4, 3), index, dtype=np.uint8)
+
+    def predict_rgb(state, rgb):
+        np.testing.assert_array_equal(state[:, 0], expected)
+        np.testing.assert_array_equal(rgb[:, 0, 0, 0], expected)
+        return [[0.] * 7]
+
+    model = SimpleNamespace(state_dim=7, n_obs_steps=len(history) + 1, predict_rgb=predict_rgb)
+    monkeypatch.setattr(compare_recording, "read_events", lambda _: events)
+    monkeypatch.setattr(compare_recording, "raw_frames", lambda *_: mapping)
+    monkeypatch.setattr(compare_recording, "converted_dataset", lambda *_: data)
+    monkeypatch.setattr(compare_recording, "dataset_inputs", dataset_inputs)
+    monkeypatch.setattr(compare_recording, "ActModel", lambda _: model)
+    monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path), "--dataset", str(tmp_path)])
+    compare_recording.main()
+    report = json.loads(capsys.readouterr().out)
+    if expected is None:
+        assert report["skipped"] == "missing_history"
+        assert not reads
+    else:
+        assert reads == expected
+        assert report["dataset_index"] == 7
+        assert report["offline_actions"] == [[0.] * 7]
+
+
+def test_multiframe_replay_rejects_sparse_legacy_request(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "diagnostics"
+    folder.mkdir()
+    (folder / "a.jpg").write_bytes(b"a")
+    (folder / "b.jpg").write_bytes(b"b")
+    settings = dict(backend="torch", checkpoint_path="test", export_path="", trt_precision="", device="cpu")
+    current = dict(kind="request", generation=1, request_id=1, stamp_ns=2, positions=[2.] * 7,
+                   jpeg="b.jpg", overlap_steps=0)
+    older = dict(stamp_ns=1, positions=[1.] * 7, jpeg="a.jpg")
+    log = [dict(kind="start", generation=1, settings=settings), current,
+           dict(current, request_id=2, history=[older])]
+    monkeypatch.setattr(compare_recording, "read_events", lambda _: log)
+    calls = []
+
+    def predict(states, images):
+        calls.append((states, images))
+        return [[0.] * 7]
+
+    model = SimpleNamespace(state_dim=7, n_obs_steps=2, predict=predict)
+    monkeypatch.setattr(compare_recording, "ActModel", lambda _: model)
+    monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path)])
+    compare_recording.main()
+    first, second = map(json.loads, capsys.readouterr().out.splitlines())
+    assert "need n_obs_steps=2" in first["offline_error"]
+    assert calls == [([[1.] * 7, [2.] * 7], [b"a", b"b"])]
+    assert second["offline_actions"] == [[0.] * 7]
 
 
 def test_replay_loads_and_warms_only_when_settings_change(tmp_path, monkeypatch, capsys):
@@ -147,6 +221,7 @@ def test_replay_loads_and_warms_only_when_settings_change(tmp_path, monkeypatch,
 
     class Model:
         state_dim = 7
+        n_obs_steps = 1
 
         def __init__(self, settings):
             calls.append(settings.checkpoint_path)

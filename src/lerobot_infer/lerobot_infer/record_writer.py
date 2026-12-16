@@ -94,6 +94,10 @@ def record(root, stream):
                 elif kind == "request":
                     filename = f"request_{meta['request_id']:08d}.jpg"
                     (diagnostics / filename).write_bytes(jpeg)
+                    for index, frame in enumerate(meta.get("history", ())):
+                        name = f"request_{meta['request_id']:08d}_history_{index:03d}.jpg"
+                        (diagnostics / name).write_bytes(frame["jpeg"])
+                        frame["jpeg"] = name
                     event(dict(meta, jpeg=filename))
                 else:
                     if kind == "start":

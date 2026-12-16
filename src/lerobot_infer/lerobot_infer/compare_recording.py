@@ -12,12 +12,15 @@ import numpy as np
 
 from .config import IMAGE_KEY, JOINT_COUNT
 from .model import ActModel, ModelSettings
+from .protocol import window_inputs
+from .recording import read_history, recorded_window
 
 
 def raw_frames(root, episodes, requests):
     import pyarrow.parquet as pq
 
-    wanted = {(r["generation"], r["stamp_ns"]) for r in requests}
+    wanted = {(r["generation"], frame["stamp_ns"]) for r in requests
+              for frame in [*r.get("history", ()), r]}
     mapping = {}
     for event in episodes:
         episode = event["episode"]
@@ -66,6 +69,21 @@ def replay_settings(settings, args):
         if args.device == "cpu":
             options["torch_precision"] = "fp32"
     return ModelSettings(**options)
+
+
+def _window_frames(request, steps, mapping, raw_frame):
+    """按时间戳匹配整个窗口，缺帧、跨回合或超出当前帧时跳过该请求。"""
+    episode, current_frame = raw_frame
+    frames = []
+    for observation in recorded_window(request, steps):
+        match = mapping.get((request["generation"], observation["stamp_ns"]))
+        if match is None:
+            return None
+        matched_episode, frame = match
+        if matched_episode != episode or frame > current_frame:
+            return None
+        frames.append(frame)
+    return frames
 
 
 def dataset_inputs(data, index, state_dim):
@@ -147,7 +165,8 @@ def main():
                 continue
             episode, frame = raw_frame
             info = data.meta.episodes[episode]
-            index = int(info["dataset_from_index"]) + frame
+            episode_start = int(info["dataset_from_index"])
+            index = episode_start + frame
             if index >= int(info["dataset_to_index"]):
                 print(json.dumps(dict(report, skipped="terminal_frame")))
                 continue
@@ -163,19 +182,32 @@ def main():
             loaded_settings = settings
         if model.state_dim != len(request["positions"]):
             parser.error(f"Model dimension {model.state_dim} differs from request {request_id}")
-        if args.dataset:
-            state, rgb = dataset_inputs(data, index, model.state_dim)
-            started = perf_counter()
-            actual = model.predict_rgb(state, rgb)
-            report["dataset_index"] = index
-        else:
-            jpeg = (diagnostics / request["jpeg"]).read_bytes()
-            started = perf_counter()
-            try:
-                actual = model.predict(request["positions"], jpeg)
-            except ValueError as exc:
-                print(json.dumps(dict(report, offline_error=str(exc))))
-                continue
+        steps = model.n_obs_steps
+        report["n_obs_steps"] = steps
+        try:
+            if args.dataset:
+                frames = _window_frames(request, steps, mapping, raw_frame)
+                if frames is None:
+                    print(json.dumps(dict(report, skipped="missing_history")))
+                    continue
+                inputs = [dataset_inputs(data, episode_start + offset, model.state_dim) for offset in frames]
+                if steps == 1:
+                    state, rgb = inputs[0]
+                else:
+                    states, images = zip(*inputs)
+                    state, rgb = np.stack(states), np.stack(images)
+                started = perf_counter()
+                actual = model.predict_rgb(state, rgb)
+                report["dataset_index"] = index
+            else:
+                jpeg = (diagnostics / request["jpeg"]).read_bytes()
+                history = read_history(diagnostics, request, steps)
+                inputs = window_inputs(dict(request, history=history), jpeg, steps)
+                started = perf_counter()
+                actual = model.predict(*inputs)
+        except (ValueError, FileNotFoundError) as exc:
+            print(json.dumps(dict(report, offline_error=str(exc))))
+            continue
         report["offline_ms"] = (perf_counter() - started) * 1000
         report.update(compare_actions(result.get("actions"), actual, model.state_dim, request_id, parser))
         print(json.dumps(report, allow_nan=False))

@@ -3,14 +3,26 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lerobot_infer.config import PARAMETERS, load_config
+from lerobot_infer.config import PARAMETERS, load_config, validate_execution
 from lerobot_infer.trajectory import ActionSchedule
 
-ROOT = Path(__file__).resolve().parents[1] / "config"
+
+@pytest.mark.parametrize("backend,key", [("torch", "checkpoint_path"), ("tensorrt", "export_path")])
+def test_model_must_be_selected(backend, key, control_yaml):
+    params = dict(PARAMETERS, backend=backend)
+    with pytest.raises(ValueError, match=key):
+        validate_execution(params)
+    current = dict(load_config(control_yaml), backend=backend, execution_mode="fifo")
+    current[key] = ""
+    control_yaml.write_text(yaml.safe_dump(current))
+    with pytest.raises(ValueError, match=key):
+        load_config(control_yaml)
+    current[key] = "explicit-model"
+    validate_execution(current)
 
 
-def test_control_boundary(tmp_path):
-    params = load_config(ROOT / "t4_control.yaml")
+def test_control_boundary(tmp_path, control_yaml):
+    params = load_config(control_yaml)
     assert params.keys() == PARAMETERS.keys()
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(dict(params, control_enabled=True)))
@@ -23,11 +35,11 @@ def test_control_boundary(tmp_path):
 @pytest.mark.parametrize("change", [
     "control_enabled: true", "experiment: T4", "control_enabled: 'false'",
     "control_enabled: yes", "replan_steps: true", "replan_steps: 51",
-    "max_execution_steps: 51", "velocity_scale: .nan", "device: bad",
+    "max_execution_steps: 51", "velocity_scale: .nan", "device: bad", "n_obs_steps: 2",
 ])
-def test_invalid_config(tmp_path, change):
+def test_invalid_config(tmp_path, change, control_yaml):
     path = tmp_path / "bad.yaml"
-    data = (ROOT / "t4_control.yaml").read_text()
+    data = control_yaml.read_text()
     key = change.split(":")[0]
     if change != "control_enabled: true":
         data = "\n".join(line for line in data.splitlines() if not line.startswith(key + ":"))
@@ -45,11 +57,11 @@ def test_missing_or_malformed_config(tmp_path, data):
         load_config(path)
 
 
-def test_changes_take_effect_without_rebuild(tmp_path, monkeypatch):
+def test_changes_take_effect_without_rebuild(tmp_path, monkeypatch, control_yaml):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     path = Path("custom.yaml")
-    params = load_config(ROOT / "t4_control.yaml")
+    params = load_config(control_yaml)
     params["replan_steps"] = 10  # Keep both test horizons valid regardless of the live profile.
     for horizon in (21, 30):
         params["max_execution_steps"] = horizon

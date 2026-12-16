@@ -4,9 +4,10 @@
 backend: torch
 worker_python: /home/scl/work/lerobot/.venv/bin/python
 device: cuda:0
-checkpoint_path: /home/scl/work/lerobot/outputs/train/act_rm75b_joints_20261214_201446_859721759/checkpoints/030000/pretrained_model
+# 手动填写所选后端的模型路径。PyTorch 从 config.json 读取 n_obs_steps。
+checkpoint_path: ""
 torch_precision: fp32
-export_path: /home/scl/work/lerobot/outputs/export/act_rm75b_joints_20261207_144605_597387410/030000
+export_path: ""
 trt_precision: fp32
 model_warmup_steps: 5
 cuda_keepalive: true
@@ -22,14 +23,14 @@ execution_mode: timestamp
 prediction_steps: 50
 trajectory_fps: 30
 control_frequency: 30
-replan_steps: 24
+replan_steps: 10
 max_execution_steps: 50
 
 # 设备控制。启用后按小写 s 将下发运动目标
 control_enabled: true
 arm_command_mode: canfd
 velocity_limit_mode: uniform
-velocity_scale: 0.25
+velocity_scale: 0.8
 
 # 超时（秒）
 inference_timeout_s: 3.0
@@ -38,5 +39,5 @@ emergency_ack_timeout_s: 2.0
 
 # 录制与耗时统计
 record_enabled: true
-record_dir: outputs
+record_dir: outputs/records
 profiling_enabled: true

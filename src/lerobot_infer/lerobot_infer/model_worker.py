@@ -7,7 +7,7 @@ import select
 from time import monotonic, perf_counter
 
 from .model import ActModel, ModelSettings
-from .protocol import receive, send
+from .protocol import receive, send, window_inputs
 
 
 def wait_for_request(reader, pulse):
@@ -36,7 +36,8 @@ def main():
             send(writer, {"kind": "fatal", "message": f"{type(exc).__name__}: {exc}"})
             return 1
         send(writer, {"kind": "ready", "state_dim": model.state_dim, "model_path": model.model_path,
-                      "steps": model.steps})
+                      "steps": model.steps, "n_obs_steps": model.n_obs_steps})
+        generation = None
         while True:
             try:
                 request, jpeg = wait_for_request(reader, pulse)
@@ -46,7 +47,11 @@ def main():
             response["worker_started"] = monotonic()
             started = perf_counter()
             try:
-                response.update(kind="actions", actions=model.predict(request["positions"], jpeg))
+                if generation != request["generation"] and model.policy is not None:
+                    model.policy.reset()
+                    generation = request["generation"]
+                inputs = window_inputs(request, jpeg, model.n_obs_steps)
+                response.update(kind="actions", actions=model.predict(*inputs))
                 response["timings"] = model.timings
             except Exception as exc:
                 response.update(kind="error", message=f"{type(exc).__name__}: {exc}")

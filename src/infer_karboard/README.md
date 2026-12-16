@@ -40,31 +40,7 @@ colcon build \
 
 ## 1.2 启动推理服务
 
-先按[推理包指南](../lerobot_infer/README.md#4-启动推理)准备依赖、模型和设备。在推理终端加载工作区后启动推理节点。首次联调请按[配置指南](../../ros2/README.md)将 `control_enabled` 改为 `false`。默认值为 `true`，按 `s` 会实际控制机械臂和夹爪。环境脚本参数见表 1。
-
-```bash
-# 加载工作区环境
-source \
-  install/setup.bash
-```
-
-```bash
-# 启动推理节点及其服务
-ros2 launch \
-  lerobot_infer \
-  lerobot_infer.launch.py \
-  config:="$PWD/src/lerobot_infer/config/t4_control.yaml"
-```
-
-表 3 `ros2 launch` 参数
-
-| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
-| --- | --- | --- | --- |
-| 包名或启动文件路径 | 定位启动入口 | 输入值或文件 | 必填，此处为 `lerobot_infer` |
-| 启动文件名 | 在指定包中查找启动文件 | 输入值 | 使用包名时必填，此处为 `lerobot_infer.launch.py` |
-| `config` | 选择完整 YAML 配置 | 输入文件 | 必填，无默认值。其他推理参数只在文件中设置 |
-
-通用启动选项见[设备启动指南](../lerobot_infer/README.md#2-启动设备)，模型、设备和超时设置见[配置参数](../lerobot_infer/README.md#5-配置参数)。
+按推理包指南[配置模型](../lerobot_infer/README.md#3-配置推理)并[启动推理节点](../lerobot_infer/README.md#4-启动推理)。首次联调请先确认启动日志显示 `control_enabled=False`。默认配置允许实机控制，按 `s` 会驱动机械臂和夹爪。
 
 ## 1.3 启动键盘节点并操作
 
@@ -83,7 +59,7 @@ ros2 run \
   infer_karboard
 ```
 
-表 4 `ros2 run` 参数和运行环境
+表 3 `ros2 run` 参数和运行环境
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
@@ -99,7 +75,7 @@ ros2 run \
 
 键盘会显示 `/lerobot_infer/feedback_notice` 上的中断和恢复提示。若 T4 控制期间机械臂反馈中断，等到终端提示反馈连续稳定 0.5 秒，再确认现场并按小写 `s` 重新开始。中断期间按键不会预约启动。
 
-表 5 按键与 ROS 2 服务
+表 4 按键与 ROS 2 服务
 
 | 按键 | ROS 2 服务 | 操作 | 类型 |
 | --- | --- | --- | --- |

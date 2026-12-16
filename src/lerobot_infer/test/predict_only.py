@@ -15,37 +15,60 @@ from sensor_msgs.msg import CompressedImage, JointState
 from std_msgs.msg import Header
 from std_srvs.srv import Trigger
 
-from lerobot_infer.config import JOINT_NAMES, load_config
+from lerobot_infer.config import JOINT_NAMES, SYNC_SLOP_NS, load_config
 from lerobot_infer.node import InferNode
 
 
 def replay(node, session):
-    """Replay forward in source time, holding the last known input between sparse requests."""
+    """多帧策略只能按顺序回放连续观测，禁止跨重规划间隔重复同一帧。"""
     folder = session / "diagnostics"
-    frames = [(e["stamp_ns"], e["positions"], (folder / e["jpeg"]).read_bytes())
-              for e in map(json.loads, (folder / "events.jsonl").read_text().splitlines())
-              if e["kind"] == "request"]
+    requests = [e for e in map(json.loads, (folder / "events.jsonl").read_text().splitlines())
+                if e["kind"] == "request"]
+    if not requests or len({r["generation"] for r in requests}) != 1:
+        raise ValueError("Expected one recorded inference run")
+    multi = node.n_obs_steps > 1
+    frames = []
+    for request in requests:
+        window = [*request.get("history", ()), request] if multi else [request]
+        for frame in window:
+            stamp = frame["stamp_ns"]
+            if multi and frames:
+                delta = stamp - frames[-1][0]
+                if delta <= 0:
+                    continue  # 重叠窗口或首帧补齐
+                if delta > SYNC_SLOP_NS:
+                    raise ValueError("Sparse ROS replay lacks continuous history. Use compare_recording "
+                                     "or benchmark_act.py --session for individual recorded windows.")
+            frames.append((stamp, frame["positions"], (folder / frame["jpeg"]).read_bytes()))
     offsets = [(stamp - frames[0][0]) * 1e-9 for stamp, _, _ in frames]
     if offsets != sorted(offsets):
         raise ValueError("Expected a single recording with increasing timestamps")
     started = None
+    index = 0
     camera = node.create_publisher(CompressedImage, "/replay/image", 1)
     arm = node.create_publisher(JointState, "/replay/arm", 1)
     grip = node.create_publisher(Dex1Opening, "/replay/grip", 1)
 
     def publish():
-        nonlocal started
+        nonlocal started, index
         if not node.ready:
             return
         if started is None:
             started = time.monotonic()
         elapsed = time.monotonic() - started
-        if elapsed > offsets[-1]:
+        if multi:
+            if index == len(frames):
+                return
+            _, q, jpeg = frames[index]
+            index += 1
+        elif elapsed > offsets[-1]:
             return
-        _, q, jpeg = frames[bisect_right(offsets, elapsed) - 1]
+        else:
+            _, q, jpeg = frames[bisect_right(offsets, elapsed) - 1]
         header = Header(stamp=node.get_clock().now().to_msg())
         arm.publish(JointState(header=header, name=list(JOINT_NAMES), position=q[:7]))
-        grip.publish(Dex1Opening(opening=q[7], left_feedback_epoch=1))
+        if node.uses_gripper:
+            grip.publish(Dex1Opening(opening=q[7], left_feedback_epoch=1))
         camera.publish(CompressedImage(header=header, format="jpeg", data=jpeg))
 
     node.create_timer(1 / 30, publish)
@@ -82,10 +105,14 @@ def main():
     try:
         if node.control or any(hasattr(node, key) for key in ("arm", "selected_gripper", "move_stop")):
             raise RuntimeError("Unexpected hardware publisher")
+        deadline = time.monotonic() + 130
+        while not node.ready:
+            if node.worker_error or time.monotonic() > deadline:
+                raise RuntimeError(node.worker_error or "Model not ready")
+            executor.spin_once(timeout_sec=0.1)
         if args.replay:
             replay(node, args.replay)
-        deadline = time.monotonic() + 130
-        while not node.ready or node._observation(time.monotonic()) is None:
+        while node._observation(time.monotonic()) is None:
             if node.worker_error or time.monotonic() > deadline:
                 raise RuntimeError(node.worker_error or "No synchronized observations")
             executor.spin_once(timeout_sec=0.1)

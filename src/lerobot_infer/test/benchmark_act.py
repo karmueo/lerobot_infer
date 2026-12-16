@@ -9,15 +9,16 @@ from time import perf_counter, sleep
 
 from lerobot_infer.config import IMAGE_KEY, load_config
 from lerobot_infer.model import ModelSettings
+from lerobot_infer.recording import read_history
 from lerobot_infer.worker import Worker
 
 
-def observations(args, checkpoint):
+def observations(args, checkpoint, steps):
     if args.session:
         root = args.session / "diagnostics"
         for event in map(json.loads, (root / "events.jsonl").read_text().splitlines()):
             if event["kind"] == "request":
-                yield event, (root / event["jpeg"]).read_bytes()
+                yield event, (root / event["jpeg"]).read_bytes(), read_history(root, event, steps)
         return
 
     import pyarrow.parquet as pq
@@ -34,8 +35,12 @@ def observations(args, checkpoint):
         if len(set(table["episode_index"].to_pylist())) != 1:
             raise ValueError("This benchmark expects one episode per JPEG shard")
         for i in range(0, len(table), args.stride):
+            # stride 只控制预测起点，相邻观测仍相差一帧。
+            history = [dict(positions=table["observation.state"][j].as_py(),
+                            jpeg=table[IMAGE_KEY][j].as_py()["bytes"])
+                       for j in (max(0, k) for k in range(i - steps + 1, i))]
             yield dict(episode=episode, frame=i, positions=table["observation.state"][i].as_py(),
-                       labels=table["action"].slice(i, 50).to_pylist()), table[IMAGE_KEY][i].as_py()["bytes"]
+                       labels=table["action"].slice(i, 50).to_pylist()), table[IMAGE_KEY][i].as_py()["bytes"], history
 
     if missing:
         raise ValueError(f"Missing validation episodes: {sorted(missing)}")
@@ -64,17 +69,18 @@ def main():
             raise RuntimeError(ready)
         print(ready, flush=True)
         with args.output.open("x") as out:
-            for rid, (event, jpeg) in enumerate(observations(args, Path(ready["model_path"])), 1):
+            samples = observations(args, Path(ready["model_path"]), ready["n_obs_steps"])
+            for rid, (event, jpeg, history) in enumerate(samples, 1):
                 if rid == 1 and args.idle_s:
                     sleep(args.idle_s)
                 start = perf_counter()
-                worker.submit(dict(positions=event["positions"], generation=1, request_id=rid), jpeg)
+                worker.submit(dict(positions=event["positions"], history=history, generation=1, request_id=rid), jpeg)
                 response = worker.outbox.get(timeout=30)
                 if response["kind"] != "actions":
                     raise RuntimeError(response)
                 response["roundtrip_ms"] = (perf_counter() - start) * 1000
                 out.write(json.dumps({**event, **response, "config_path": str(path),
-                                      "params": params,
+                                      "params": params, "n_obs_steps": ready["n_obs_steps"],
                                       "idle_s": args.idle_s if rid == 1 else 0,
                                       "cuda_keepalive": params["cuda_keepalive"]}, allow_nan=False) + "\n")
                 if rid % 100 == 0:

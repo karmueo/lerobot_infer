@@ -90,6 +90,21 @@ def test_bad_jpeg_splits_raw_recording_and_preserves_diagnostics(recorder, jpeg)
     assert (recorder.path / "diagnostics/request_00000000.jpg").read_bytes() == jpeg
 
 
+def test_recorded_window_roundtrip(recorder, jpeg):
+    history = [dict(stamp_ns=i, positions=[i] * 8, jpeg=bytes([i])) for i in (1, 2)]
+    recorder.put("request", jpeg, generation=1, request_id=4, positions=[3] * 8, stamp_ns=3, history=history)
+    recorder.close()
+    assert not recorder.error
+    event = next(e for e in events(recorder) if e["kind"] == "request")
+    folder = recorder.path / "diagnostics"
+    assert (folder / event["jpeg"]).read_bytes() == jpeg
+    assert recording.read_history(folder, event, 3) == history
+    assert recording.read_history(folder, event, 2) == history[-1:]
+    assert recording.read_history(folder, event, 1) == []
+    with pytest.raises(ValueError, match="need n_obs_steps=4"):
+        recording.read_history(folder, event, 4)
+
+
 def test_raw_writer_resumes_after_converter_lock(recorder, jpeg):
     recorder.put("start", generation=1)
     frame(recorder, 1, 0, jpeg)

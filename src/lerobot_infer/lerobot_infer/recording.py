@@ -11,6 +11,19 @@ from threading import Event, Thread
 from .protocol import send
 
 
+def recorded_window(request, steps):
+    """只截取该请求内的连续观测，旧录制缺历史时不能用上次重规划替代。"""
+    frames = [*request.get("history", ()), request]
+    if len(frames) < steps:
+        raise ValueError(f"Request {request['request_id']} has {len(frames)} frame(s), need n_obs_steps={steps}")
+    return frames[-steps:]
+
+
+def read_history(folder, request, steps):
+    return [dict(frame, jpeg=(folder / frame["jpeg"]).read_bytes())
+            for frame in recorded_window(request, steps)[:-1]]
+
+
 class Recorder:
     def __init__(self, directory):
         name = datetime.now().strftime("infer_record_%Y%m%d_%H%M%S")
