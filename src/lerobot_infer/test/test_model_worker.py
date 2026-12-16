@@ -6,7 +6,15 @@ import pytest
 from lerobot_infer.config import IMAGE_KEY
 from lerobot_infer.model import ActModel, _act_window_features
 from lerobot_infer.model_worker import wait_for_request
-from lerobot_infer.protocol import receive, send, window_inputs
+from lerobot_infer.protocol import receive, send, valid_actions, window_inputs
+
+
+def test_only_complete_numeric_chunks_reach_scheduler():
+    step = [0] * 6 + [0.25]
+    assert valid_actions([step] * 8, 8, 7)
+    assert not valid_actions([step] * 7, 8, 7)
+    for invalid in (None, step[:-1], [False] * 7, ["0"] * 7, [float("nan")] * 7, [float("inf")] * 7):
+        assert not valid_actions([step] * 7 + [invalid], 8, 7)
 
 
 def test_act_window_excludes_only_auxiliary_tcp_states():
@@ -62,6 +70,12 @@ def test_jpeg_window_preserves_rgb_and_frame_order(monkeypatch, steps):
     np.testing.assert_array_equal(rgb, expected[0] if steps == 1 else np.stack(expected))
     assert rgb.flags.c_contiguous
     assert model.timings["jpeg_ms"] >= 0 and model.timings["rgb_ms"] >= 0
+    if steps > 1:
+        decode = Mock(wraps=cv2.imdecode)
+        monkeypatch.setattr(cv2, "imdecode", decode)
+        padded = model.predict([], [memoryview(frames[0]).tobytes() for _ in range(steps)])
+        np.testing.assert_array_equal(padded, np.stack([expected[0]] * steps))
+        assert decode.call_count == 1
     frames[-1] = b"invalid"
     with pytest.raises(ValueError, match="decodable"):
         model.predict([], frames[0] if steps == 1 else frames)
@@ -76,7 +90,7 @@ def test_explicit_tensor_layout(monkeypatch, steps):
     monkeypatch.setattr(adapter, "IMAGE_SHAPE", (3, 2, 4))
     model = ActModel.__new__(ActModel)
     model.torch, model.np, model.device = torch, np, torch.device("cpu")
-    model.n_obs_steps, model.state_dim, model.steps = steps, 8, 50
+    model.n_obs_steps, model.state_dim, model.action_dim, model.steps = steps, 8, 8, 50
     model.pre = model.post = lambda x: x
     model.exported = None
     model.fp16 = model.profile = False

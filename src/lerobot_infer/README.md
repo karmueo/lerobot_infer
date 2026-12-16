@@ -5,13 +5,20 @@
 - [1 环境与构建](#sec-1)
 - [2 启动设备](#sec-2)
 - [3 配置推理](#sec-3)
+  - [3.1 ACT推理配置](#sec-3-1)
+  - [3.2 DP TCP相对位姿推理配置](#sec-3-2)
 - [4 启动推理](#sec-4)
-  - [4.1 仅预测](#sec-4-1)
-  - [4.2 实机控制](#sec-4-2)
-  - [4.3 键盘操作](#sec-4-3)
-  - [4.4 检查预测与服务](#sec-4-4)
-- [5 配置参数](#sec-5)
-  - [5.1 轨迹调度与限速](#sec-5-1)
+  - [4.1 启动仅预测节点](#sec-4-1)
+    - [4.1.1 启动 ACT 关节推理](#sec-4-1-1)
+    - [4.1.2 启动 DP TCP 相对位姿推理](#sec-4-1-2)
+  - [4.2 通过键盘开始推理](#sec-4-2)
+  - [4.3 通过服务启停推理](#sec-4-3)
+  - [4.4 检查预测](#sec-4-4)
+    - [4.4.1 检查 ACT 关节角](#sec-4-4-1)
+    - [4.4.2 检查 DP TCP 目标位姿](#sec-4-4-2)
+    - [4.4.3 检查夹爪开度和发布频率](#sec-4-4-3)
+  - [4.5 实机控制](#sec-4-5)
+- [5 轨迹调度与限速](#sec-5)
 - [6 异常处理](#sec-6)
 - [7 录制与离线回放](#sec-7)
   - [7.1 用原始 JPEG 复现预测](#sec-7-1)
@@ -197,35 +204,126 @@ ros2 launch \
 
 ## 3 配置推理
 
-编辑 [t4_control.yaml](config/t4_control.yaml)，保留[第 5 节](#sec-5)列出的全部 YAML 字段。若节点已运行，先按 `e` 停止发布目标，再退出旧节点。保存后重启即可，无需重新构建。**不要同时运行多个推理节点或遥操程序。**
+启动时用 `config:=` 指定完整的 YAML。切换配置前按 `e` 停止发布目标，退出旧节点后再启动。**不要同时运行多个推理节点或遥操程序。**
 
-**模板没有默认模型，且默认允许实机控制。** 首次联调请先改为仅预测。下面使用本机双帧检查点，换模型时替换路径。
+除表中注明可省略的字段外，其余字段均必填。见[配置校验](lerobot_infer/config.py)和[模型加载](lerobot_infer/model.py)。
 
-```yaml
-backend: torch
-checkpoint_path: /path/to/checkpoint/pretrained_model
-control_enabled: false
-```
+<a id="sec-3-1"></a>
 
-<details>
-<summary>模型路径和控制模式</summary>
+### 3.1 ACT推理配置
+
+编辑 [act_joints.yaml](config/act_joints.yaml)。**首次联调请将 `control_enabled` 改为 `false`，避免按 `s` 后驱动设备。**
 
 <a id="table-6"></a>
 
-表 6 运行模式与模型选择
+表 6 ACT 推理参数
 
-| **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
+| **配置项** | **参数作用** | **输入/输出** | **模板值与取值要求** |
 | --- | --- | --- | --- |
-| `backend` | 选择推理后端 | 输入值 | 必填，模板为 `torch`，另支持 `tensorrt` |
-| `checkpoint_path` | 选择 PyTorch 检查点 | 输入目录 | 模板留空，使用 PyTorch 时必须填写 |
-| `export_path` | 选择 TensorRT 导出包 | 输入目录 | 模板留空，TensorRT 必填，仅支持单帧七维 FIFO |
-| `control_enabled` | 决定按下 `s` 后是否控制设备 | 行为控制项 | 必填，模板为 `true`（实机），`false` 仅预测 |
+| `policy_type` | 策略类型 | 输入值 | `act`（默认），可省略 |
+| `action_space` | 动作空间 | 输入值 | `joint`（默认），可省略 |
+| `backend` | 推理后端 | 输入值 | `torch`，另可选 `tensorrt`，仅限单帧七维 FIFO |
+| `worker_python` | 模型进程解释器 | 输入文件 | `…/venv-dp/bin/python`，须可执行并安装对应的 LeRobot 依赖 |
+| `device` | 推理设备 | 输入值 | `cuda:0`，支持 `cuda`、`cuda:编号`，PyTorch 仅预测且使用 FP32 时可选 `cpu` |
+| `checkpoint_path` | PyTorch 检查点 | 输入目录 | `…/checkpoints/best/pretrained_model`，使用 PyTorch 时须填写，观测帧数从模型的 `config.json` 读取 |
+| `torch_precision` | PyTorch 精度 | 输入值 | `fp32`，仅在 CUDA 上使用 PyTorch 时可选 `fp16` |
+| `export_path` | TensorRT 导出包 | 输入目录 | `""`，使用 TensorRT 时须填写 |
+| `trt_precision` | TensorRT 精度 | 输入值 | `fp32`，另可选 `fp16`，仅 TensorRT 生效 |
+| `model_warmup_steps` | 预热次数 | 输入值 | `5`，非负整数，`0` 跳过预热 |
+| `cuda_keepalive` | CUDA 保活 | 行为控制项 | `true`，可设为 `false` 关闭 |
+| `arm_action_source` | 机械臂动作标签 | 输入值 | `command`，固定为关节指令 |
+| `gripper_action_source` | 夹爪动作标签 | 输入值 | `future_state`，另可选 `command` 或 `unspecified`，八维时间戳模式禁用后者 |
+| `action_offset_steps` | 首个动作相对观测的偏移 | 输入值 | `1`，固定为下一帧 |
+| `gripper_motor_id` | 夹爪电机编号 | 输入值 | `1` 为左侧，`0` 为右侧 |
+| `execution_mode` | 轨迹调度 | 输入值 | `timestamp`，仅 PyTorch 支持时间戳调度，另可选 `fifo` |
+| `prediction_steps` | 每次预测步数 | 输入值 | `50`，固定值 |
+| `trajectory_fps` | 轨迹采样频率 | 输入值 | `30`，单位为 Hz，固定值 |
+| `control_frequency` | 控制频率 | 输入值 | `30`，单位为 Hz，固定值 |
+| `replan_steps` | 时间戳模式最短重规划间隔 | 输入值 | `16`，正整数，单位为步，须小于 `max_execution_steps` |
+| `max_execution_steps` | 单段轨迹最多执行步数 | 输入值 | `50`，整数，不超过 `prediction_steps` |
+| `control_enabled` | 允许下发实机目标 | 行为控制项 | `true`，按 `s` 后控制设备，设为 `false` 仅预测 |
+| `arm_command_mode` | 机械臂指令模式 | 输入值 | `canfd`，低跟随透传，另可选 `movej` 逐点规划 |
+| `velocity_limit_mode` | 关节限速方式 | 输入值 | `uniform`，七轴等比例缩放，另可选 `per_joint` 逐轴裁剪 |
+| `velocity_scale` | 关节速度上限倍率 | 输入值 | `0.8`，大于 0 且不超过 1 |
+| `inference_timeout_s` | 单次推理超时 | 输入值 | `3.0`，正数，单位为秒，不延长轨迹有效期 |
+| `model_startup_timeout_s` | 模型启动超时 | 输入值 | `120.0`，正数，单位为秒 |
+| `emergency_ack_timeout_s` | 停止回执超时 | 输入值 | `2.0`，正数，单位为秒 |
+| `record_enabled` | 录制会话 | 行为控制项 | `true`，可设为 `false` 关闭 |
+| `record_dir` | 录制父目录 | 输出目录 | `outputs/records`，相对路径以启动目录为基准 |
+| `profiling_enabled` | 统计分段耗时 | 行为控制项 | `true`，可设为 `false` 关闭 |
 
-</details>
+<a id="sec-3-2"></a>
 
-所选路径为空时启动报错。[PyTorch 推理进程](lerobot_infer/model.py)从检查点 `config.json` 读取正整数 `n_obs_steps`，缺省为 1。不要把该字段写入 YAML。多帧模型需要支持观测历史的 LeRobot（如 `scl_dev2` 的 `2b2551cc`）。
+### 3.2 DP TCP相对位姿推理配置
 
-[采集端](lerobot_infer/node.py)按时间从旧到新组合图像、关节角和可选夹爪开度。首帧向前补齐，停止时清空。图像间隔超过 50 ms 或历史反馈无法对齐时，等待完整连续窗口。30 Hz 下若每 10 步重规划一次，双帧窗口依次为 `[0, 0]`、`[9, 10]`、`[19, 20]`。预测以最新帧为起点。
+编辑 [dp_tcp.yaml](config/dp_tcp.yaml)。**默认仅预测。请保持 `control_enabled: false`，先验证模型和延迟。**
+
+模板使用 `outputs/checkpoints/last/pretrained_model` 下的 50 步 DDPM 双参考系模型。节点始终提供回合首帧坐标系下的双帧七维状态。LeRobot 预处理器增加相对当前帧的特征，配对的后处理器将动作还原到回合首帧坐标系。旧版无位姿处理器的单参考系模型仍可使用。更换权重时请核对训练数据的坐标系、动作标签和标定。
+
+<a id="table-7"></a>
+
+表 7 DP TCP 相对位姿推理参数
+
+| **配置项** | **参数作用** | **输入/输出** | **模板值与取值要求** |
+| --- | --- | --- | --- |
+| `policy_type` | 策略类型 | 输入值 | `diffusion`，仅支持此值 |
+| `action_space` | 动作空间 | 输入值 | `episode_start_tcp`，相对回合起始 TCP 位姿 |
+| `robot_tcp_calibration` | 末端到抓取中心的标定 | 输入文件 | `…/umi_teleop/config/T_end_tcp.local.yaml`，须与示教时的标定一致，ROS 环境需安装 `Robotic_Arm` |
+| `backend` | 推理后端 | 输入值 | `torch`，仅支持 PyTorch |
+| `worker_python` | 模型进程解释器 | 输入文件 | `…/venv-dp/bin/python`，须可执行并安装对应的 LeRobot 依赖 |
+| `device` | 推理设备 | 输入值 | `cuda:0`，支持 `cuda`、`cuda:编号`，PyTorch 仅预测且使用 FP32 时可选 `cpu` |
+| `checkpoint_path` | PyTorch 检查点 | 输入目录 | `…/checkpoints/last/pretrained_model`，双帧、七维 DP 模型，预测 8 步 |
+| `torch_precision` | PyTorch 精度 | 输入值 | `fp32`，仅在 CUDA 上使用 PyTorch 时可选 `fp16` |
+| `dp_optimize` | 启用 DP 的 U-Net 优化、并行 JPEG 解码与 uint8 上传 | 行为控制项 | `true`，可省略，默认 `false`，仅 CUDA 可开启 |
+| `dp_num_inference_steps` | DDPM 去噪次数 | 输入值 | 模板为 `20`，省略时为 `50`。取正整数，不得超过检查点训练步数（50 或 100） |
+| `export_path` | TensorRT 导出包 | 输入目录 | `""`，留空 |
+| `trt_precision` | TensorRT 精度 | 输入值 | `fp32`，PyTorch 不使用，另可填 `fp16` |
+| `model_warmup_steps` | 预热次数 | 输入值 | `2`，非负整数，`0` 跳过预热 |
+| `cuda_keepalive` | CUDA 保活 | 行为控制项 | `true`，可设为 `false` 关闭 |
+| `arm_action_source` | 机械臂动作标签 | 输入值 | `future_state`，固定为未来实测位姿 |
+| `gripper_action_source` | 夹爪动作标签 | 输入值 | `future_state`，固定为未来实测开度 |
+| `action_offset_steps` | 首个动作相对观测的偏移 | 输入值 | `1`，固定为下一帧 |
+| `gripper_motor_id` | 夹爪电机编号 | 输入值 | `1` 为左侧，`0` 为右侧 |
+| `execution_mode` | 轨迹调度 | 输入值 | `timestamp` 按观测时间插值，`fifo` 按队列顺序执行，两者均支持实机 |
+| `prediction_steps` | 每次预测步数 | 输入值 | `8`，固定值 |
+| `trajectory_fps` | 轨迹采样频率 | 输入值 | `30`，单位为 Hz，固定值 |
+| `control_frequency` | 控制频率 | 输入值 | `30`，单位为 Hz，固定值 |
+| `replan_steps` | 时间戳模式最短重规划间隔 | 输入值 | `4`，正整数，单位为步，须小于 `max_execution_steps` |
+| `max_execution_steps` | 单段轨迹最多执行步数 | 输入值 | `8`，整数，不超过 `prediction_steps` |
+| `control_enabled` | 允许下发实机目标 | 行为控制项 | `false`，仅预测，设为 `true` 前须验证实时性 |
+| `arm_command_mode` | 机械臂指令模式 | 输入值 | `canfd`，低跟随透传，另可选 `movej` 逐点规划 |
+| `velocity_limit_mode` | 关节限速方式 | 输入值 | `uniform`，七轴等比例缩放，另可选 `per_joint` 逐轴裁剪 |
+| `velocity_scale` | 关节速度上限倍率 | 输入值 | `0.25`，大于 0 且不超过 1 |
+| `inference_timeout_s` | 单次推理超时 | 输入值 | `30.0`，正数，单位为秒，不延长轨迹有效期 |
+| `model_startup_timeout_s` | 模型启动超时 | 输入值 | `120.0`，正数，单位为秒 |
+| `emergency_ack_timeout_s` | 停止回执超时 | 输入值 | `2.0`，正数，单位为秒 |
+| `record_enabled` | 录制会话 | 行为控制项 | `true`，可设为 `false` 关闭 |
+| `record_dir` | 录制父目录 | 输出目录 | `outputs/records`，相对路径以启动目录为基准 |
+| `profiling_enabled` | 统计分段耗时 | 行为控制项 | `true`，可设为 `false` 关闭 |
+
+#### Orin 上复测 DP 延迟
+
+启用 `dp_optimize` 且使用 `timestamp` 或开启实机控制时，从模型就绪开始，节点在后台预取相机 JPEG，待机也会占用部分 CPU。最多保留三帧，使用 JPEG 完整内容匹配。预取赶不上时，推理仍使用请求中的原始帧。诊断中的 `jpeg_ms` 仅统计提交后等待解码的时间，`rgb_ms` 包含双帧组装。ACT 不走这条路径。
+
+先在工作区根目录做离线测试。以下命令从当前配置生成独立的仅预测副本。示例需要本机已有的原始录制及离线运动学 SDK。每个窗口的前后帧间隔约 33 ms，当前帧到达 20 ms 后提交。输出依次为 P50、P95 和最大值。往返延迟不含这 20 ms、ROS 轮询及逆解。
+
+```bash
+preview=$(mktemp --suffix=.yaml)
+sed 's/^control_enabled:.*/control_enabled: false/' src/lerobot_infer/config/dp_tcp.yaml > "$preview"
+source install/setup.bash
+PYTHONPATH="$PWD/src/lerobot_infer" HF_HUB_OFFLINE=1 outputs/venv-dp/bin/python \
+  src/lerobot_infer/test/benchmark_dp.py --timing --config "$preview" \
+  --sdk-path "$HOME/.local/lib/python3.10/site-packages" \
+  --session outputs/records/infer_record_20261216_095126_m509ogjo --episodes 2 3 7 12
+```
+
+MAXN 下 GPU 仍会动态调频。`cuda_keepalive` 不锁频。需要对照时，在独立终端运行[临时稳频工具](scripts/jetson_gpu_clock.py)，再重复上述离线测试。仅该工具需要管理员权限。它会将整机 GPU 频率下限临时提高到当前上限，功耗和温度会增加。不会更改 CPU、内存、风扇或功耗模式。
+
+```bash
+sudo /usr/bin/python3 -I src/lerobot_infer/scripts/jetson_gpu_clock.py --seconds 600
+```
+
+工具打印原始下限。按 Ctrl+C 或到期后自动恢复，若其他进程更改过下限则不覆盖。强制杀死进程可能跳过恢复，请核对 `/sys/class/devfreq/17000000.gpu/min_freq`。用仅预测的 `timestamp` 节点验证时，检查从相机时间戳到接收预测的总延迟。8 步、30 Hz 下，首块须在约 133 ms 内被调度器接收。未稳定达标前保持 `control_enabled: false`。
 
 <a id="13-启动推理并检查预测"></a>
 
@@ -235,9 +333,9 @@ control_enabled: false
 
 <a id="sec-4-1"></a>
 
-### 4.1 仅预测
+### 4.1 启动仅预测节点
 
-终端二。**先将 YAML 中的 `control_enabled` 改为 `false` 并保存。**
+按[第 3 节](#sec-3)选择一份 YAML，**先设置 `control_enabled: false` 并保存**。终端二用于启动节点，终端三用于键盘操作，终端四用于服务调用和预测检查。每个终端首次使用时执行一次以下命令。
 
 ```bash
 # 加载推理工作区
@@ -245,45 +343,51 @@ source \
   install/setup.bash
 ```
 
+在终端二只执行对应模型的启动命令。核对日志中的配置路径、模型路径和 `control_enabled=False`。模型就绪且关节、右腕图像和夹爪反馈同步后，通过[键盘](#sec-4-2)或[服务](#sec-4-3)开始推理，再[检查预测](#sec-4-4)。
+
+<a id="sec-4-1-1"></a>
+
+#### 4.1.1 启动 ACT 关节推理
+
 ```bash
-# 加载 YAML 中指定的模型并等待开始请求
+# 加载 ACT 模型并等待开始请求
 ros2 launch \
   lerobot_infer \
   lerobot_infer.launch.py \
-  config:="$PWD/src/lerobot_infer/config/t4_control.yaml"
+  config:="$PWD/src/lerobot_infer/config/act_joints.yaml"
 ```
 
-<a id="table-7"></a>
+[ACT 模板](config/act_joints.yaml)指定的双帧八维模型就绪时显示 `Model ready (50 × 8), n_obs_steps=2`。
 
-表 7 [推理启动参数](launch/lerobot_infer.launch.py)
+<a id="table-8"></a>
+
+表 8 [推理启动参数](launch/lerobot_infer.launch.py)
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | `config` | 加载完整推理配置 | 输入文件 | 必填，无默认值，单层 YAML 映射。只接受一次 `config`，不支持命令行覆盖 YAML 字段 |
 
-检查日志中的配置路径、模型和 `control_enabled=False`。八维双帧模型应显示 `Model ready (50 × 8), n_obs_steps=2`。确认关节、右腕图像和 ID 1 开度已同步，直接跳到[键盘操作](#sec-4-3)，按 `s` 后[检查预测](#sec-4-4)。
+<a id="sec-4-1-2"></a>
 
-<a id="14-真机控制与操作服务"></a>
+#### 4.1.2 启动 DP TCP 相对位姿推理
+
+```bash
+# 加载 DP TCP 相对位姿模型并等待开始请求
+ros2 launch \
+  lerobot_infer \
+  lerobot_infer.launch.py \
+  config:="$PWD/src/lerobot_infer/config/dp_tcp.yaml"
+```
+
+[DP 模板](config/dp_tcp.yaml)指定的双帧七维模型就绪时显示 `Model ready (8 × 7), n_obs_steps=2`。预览时请确认配置为 `control_enabled: false`。
+
+实机可设置 `control_enabled: true` 和 `execution_mode: fifo`。FIFO 不检查首段 133 ms 覆盖要求，也不按观测时间丢弃过期动作。默认每段 8 步，剩 4 步时请求下一段，跳过请求时已排队的重叠步。队列耗尽时暂停发布，收到新结果后继续。推理慢时动作可能滞后或间断，单次推理仍受 `inference_timeout_s` 限制。
 
 <a id="sec-4-2"></a>
 
-### 4.2 实机控制
+### 4.2 通过键盘开始推理
 
-**仅在完成预测检查后启用。按 `s` 将驱动机械臂和夹爪。** 先在仅预测模式下对照首个预测目标和实测关节角、夹爪开度。按 `e` 停止预测，在终端二用 Ctrl+C 退出旧节点。将 YAML 中的 `control_enabled` 改为 `true` 并保存。确认工作区已清空、硬件急停可用、初始姿态和开度适合任务。
-
-在终端二重新执行[第 4.1 节](#sec-4-1)的环境加载和启动命令。等待 `Model ready (50 × 8)` 和实机控制待机提示，核对 `control_enabled=True` 后再使用键盘。驱动需已订阅对应指令话题。
-
-<a id="sec-4-3"></a>
-
-### 4.3 键盘操作
-
-终端三。键盘已运行时直接复用。退出键盘不会停止推理。
-
-```bash
-# 加载键盘工作区
-source \
-  install/setup.bash
-```
+终端三。键盘已运行时直接复用。按 `s` 开始推理，按 `e` 停止发布目标。退出键盘不会停止推理。
 
 ```bash
 # 启动推理键盘
@@ -295,9 +399,9 @@ ros2 run \
 <details>
 <summary>键盘启动参数</summary>
 
-<a id="table-8"></a>
+<a id="table-9"></a>
 
-表 8 [ros2 run 参数](../../../../../../opt/ros/humble/lib/python3.10/site-packages/ros2run/command/run.py)
+表 9 [ros2 run 参数](../../../../../../opt/ros/humble/lib/python3.10/site-packages/ros2run/command/run.py)
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -309,9 +413,9 @@ ros2 run \
 
 </details>
 
-<a id="table-9"></a>
+<a id="table-10"></a>
 
-表 9 [键盘按键](../infer_karboard/infer_karboard/node.py)（小写，无需回车）
+表 10 [键盘按键](../infer_karboard/infer_karboard/node.py)（小写，无需回车）
 
 | **按键** | **作用** |
 | --- | --- |
@@ -323,17 +427,11 @@ ros2 run \
 | `h` / `H` | 先打开夹爪，确认开度达到 98% 后再回到初始位姿 |
 | Ctrl+C | 退出键盘 |
 
-<a id="sec-4-4"></a>
+<a id="sec-4-3"></a>
 
-### 4.4 检查预测与服务
+### 4.3 通过服务启停推理
 
-另开终端。已用键盘启动时跳过服务调用。实机模式下调用开始服务与按 `s` 同样会下发目标。
-
-```bash
-# 加载服务和话题环境
-source \
-  install/setup.bash
-```
+终端四。已按 `s` 时跳过本节。**实机模式下调用开始服务也会下发运动目标。**
 
 ```bash
 # 请求开始推理
@@ -343,14 +441,14 @@ ros2 service call \
   '{}'
 ```
 
-收到 `success: true` 后查看预测。若服务返回失败，根据响应中的 `message` 检查模型和输入后再调用。
+收到 `success: true` 后先[检查预测](#sec-4-4)。若服务返回失败，根据响应中的 `message` 检查模型和输入后再调用。
 
 <details>
 <summary>服务调用参数</summary>
 
-<a id="table-10"></a>
+<a id="table-11"></a>
 
-表 10 `ros2 service call` 参数
+表 11 `ros2 service call` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -365,24 +463,43 @@ ros2 service call \
 </details>
 
 ```bash
-# 查看预测关节角
-ros2 topic echo \
-  /lerobot_infer/predicted_joint_states
+# 完成预测检查后，停止发布目标
+ros2 service call \
+  /lerobot_infer/stop_inference \
+  std_srvs/srv/Trigger \
+  '{}'
 ```
 
-确认 `position` 按 `joint1` 到 `joint7` 排列，单位为 rad。按 Ctrl+C 结束观察。
+<a id="sec-4-4"></a>
+
+### 4.4 检查预测
+
+在终端四执行对应模型的检查命令。`--once` 收到一条消息后退出。若一直没有输出，检查终端二是否已开始推理或出现[异常](#sec-6)。话题定义见[推理节点](lerobot_infer/node.py)。
+
+<a id="sec-4-4-1"></a>
+
+#### 4.4.1 检查 ACT 关节角
+
+```bash
+# 查看一条关节角预测
+ros2 topic echo \
+  /lerobot_infer/predicted_joint_states \
+  --once
+```
+
+确认 `name` 依次为 `joint1` 到 `joint7`，`position` 包含对应的 7 个关节角（rad）。与 `/joint_states` 中同名关节的实测角度对照。
 
 <details>
 <summary>话题查看选项</summary>
 
-<a id="table-11"></a>
+<a id="table-12"></a>
 
-表 11 `ros2 topic echo` 参数
+表 12 `ros2 topic echo` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | 话题名 | 选择要订阅的话题 | 输入值 | 必填，ROS 话题名 |
-| 消息类型 | 指定消息类型 | 输入值 | 默认自动发现，此处为 `sensor_msgs/msg/JointState` |
+| 消息类型 | 指定消息类型 | 输入值 | 默认自动发现，具体类型见[发布的话题](#table-26) |
 | `--qos-profile` | 设置订阅 QoS 预设 | 行为控制项 | 默认以 `sensor_data` 为基础，支持 `unknown`、`system_default`、`sensor_data`、`services_default`、`parameters`、`parameter_events`、`action_status_default` |
 | `--qos-depth` | 覆盖订阅队列深度 | 行为控制项 | 默认随预设，整数 |
 | `--qos-history` | 覆盖历史策略 | 行为控制项 | 默认随预设，支持 `keep_last`、`keep_all`、`system_default`、`unknown` |
@@ -409,22 +526,46 @@ ros2 topic echo \
 
 </details>
 
+<a id="sec-4-4-2"></a>
+
+#### 4.4.2 检查 DP TCP 目标位姿
+
 ```bash
-# 查看预测发布频率和间隔
+# 查看一条 TCP 位姿预测
+ros2 topic echo \
+  /lerobot_infer/predicted_tcp_pose \
+  --once
+```
+
+确认 `header.frame_id` 为 `base_link`。`pose.position` 是抓取中心在基座坐标系下的位置（m），`pose.orientation` 是姿态四元数（`x, y, z, w`）。需要核对逆解关节角时，使用[关节角检查命令](#sec-4-4-1)。
+
+<a id="sec-4-4-3"></a>
+
+#### 4.4.3 检查夹爪开度和发布频率
+
+两份模板的模型均预测夹爪开度。使用七维 ACT 模型时跳过开度检查。
+
+```bash
+# 查看一条夹爪开度预测
+ros2 topic echo \
+  /lerobot_infer/predicted_gripper_opening \
+  --once
+```
+
+确认 `data` 在 0 到 1 之间。两种模型都发布关节目标，可用同一话题检查发布频率。按 Ctrl+C 结束观察。
+
+```bash
+# 查看关节目标的发布频率和间隔
 ros2 topic hz \
   /lerobot_infer/predicted_joint_states
-
-# 按 Ctrl+C 结束上一项后，在 CANFD 模式查看指令话题的发布频率
-ros2 topic hz \
-  /rm_driver/movej_canfd_cmd
 ```
 
 <details>
 <summary>话题频率统计参数</summary>
 
-<a id="table-12"></a>
+<a id="table-13"></a>
 
-表 12 [ros2 topic hz 参数](../../../../../../opt/ros/humble/lib/python3.10/site-packages/ros2topic/verb/hz.py)
+表 13 [ros2 topic hz 参数](../../../../../../opt/ros/humble/lib/python3.10/site-packages/ros2topic/verb/hz.py)
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -438,82 +579,28 @@ ros2 topic hz \
 
 </details>
 
+<a id="14-真机控制与操作服务"></a>
+
+<a id="sec-4-5"></a>
+
+### 4.5 实机控制
+
+以下操作适用于 ACT。**当前 DP 模板的推理延迟超过[重规划间隔](#sec-3-2)，请保持仅预测。**
+
+1. 在仅预测模式下核对首个预测目标与实测关节角、夹爪开度。按 `e` 或调用[停止服务](#sec-4-3)结束预测，在终端二按 Ctrl+C 退出旧节点。
+2. 确认工作区已清空、硬件急停可用、初始姿态和开度适合任务。将 ACT 配置中的 `control_enabled` 改为 `true` 并保存。
+3. 在终端二重新执行 [ACT 启动命令](#sec-4-1-1)。核对 `control_enabled=True`，等待模型就绪和实机控制待机提示，确认驱动已订阅对应指令话题。
+4. **按 `s` 或调用开始服务将驱动机械臂和夹爪。** 确认可以运动后再开始推理。
+
+```bash
+# 在 CANFD 实机控制模式下查看指令发布频率
+ros2 topic hz \
+  /rm_driver/movej_canfd_cmd
+```
+
 <a id="sec-5"></a>
 
-## 5 配置参数
-
-[模板](config/t4_control.yaml)中的 YAML 字段均必填，表中列出模板值及支持范围。`HANDUMI_ROOT` 和 `HANDUMI_PYTHON` 是可选环境变量。[配置校验](lerobot_infer/config.py) · [模型加载](lerobot_infer/model.py) · [轨迹调度](lerobot_infer/trajectory.py)
-
-<details>
-<summary>模型、输入与设备</summary>
-
-<a id="table-13"></a>
-
-表 13 模型与输入
-
-| **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
-| --- | --- | --- | --- |
-| `backend` | 选择后端 | 行为控制项 | `torch`，另支持 `tensorrt` |
-| `worker_python` | 模型进程解释器 | 输入文件 | `/home/scl/work/lerobot/.venv/bin/python`，须可执行 |
-| `device` | 推理设备 | 输入值 | `cuda:0`，支持 `cuda` 或 `cuda:编号`，PyTorch FP32 的仅预测模式可用 `cpu` |
-| `checkpoint_path` | PyTorch 模型 | 输入目录 | 模板留空，PyTorch 必填。支持模型目录、步数目录或含 `last/pretrained_model` 的目录 |
-| `torch_precision` | PyTorch 精度 | 输入值 | `fp32` 或 CUDA 上的 `fp16` |
-| `export_path` | TensorRT 完整导出包 | 输入目录 | 模板留空，TensorRT 必填。需含清单、处理器和单帧七维引擎 |
-| `trt_precision` | TensorRT 引擎精度 | 输入值 | `fp32` 或 `fp16` |
-| `model_warmup_steps` | 模型预热次数 | 输入值 | 5，非负整数 |
-| `cuda_keepalive` | 减少待机唤醒延迟，增加待机功耗 | 行为控制项 | `true` 或 `false`，CUDA 空闲时每 250 ms 执行一次轻量操作 |
-| `arm_action_source` | 七轴动作标签 | 输入值 | 仅 `command` |
-| `gripper_action_source` | 夹爪动作标签 | 输入值 | `future_state`，另支持 `command`。八维时间戳模式禁用 `unspecified` |
-| `action_offset_steps` | 动作相对观测偏移 | 输入值 | 仅 1 步 |
-| `gripper_motor_id` | 选择八维模型的夹爪 | 输入值 | 1 为左侧，0 为右侧。缺少反馈时不会切换 |
-
-</details>
-
-<details>
-<summary>轨迹和控制参数</summary>
-
-<a id="table-14"></a>
-
-表 14 轨迹和控制
-
-| **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
-| --- | --- | --- | --- |
-| `execution_mode` | 轨迹调度 | 行为控制项 | `timestamp` 仅用于 PyTorch，另可用 `fifo` |
-| `prediction_steps` | ACT 完整预测长度 | 输入值 | 固定 50，TensorRT FIFO 使用十步引擎 |
-| `trajectory_fps` | 轨迹帧率 | 输入值 | 固定 30 Hz |
-| `control_frequency` | 控制频率 | 输入值 | 固定 30 Hz |
-| `replan_steps` | 时间戳模式最短重规划间隔 | 输入值 | 10，正整数且小于执行步数 |
-| `max_execution_steps` | 从观测时刻起允许执行的步数 | 输入值 | 50，整数，上限 50。改为 30 即 1 秒 |
-| `control_enabled` | 允许下发运动目标 | 行为控制项 | 实机文件为 `true`，仅预测时改为 `false` |
-| `arm_command_mode` | 选择机械臂指令 | 行为控制项 | `canfd` 低跟随透传，或 `movej` 逐点规划 |
-| `velocity_limit_mode` | 限速方式 | 行为控制项 | `uniform` 七轴统一缩放，或 `per_joint` 逐轴裁剪 |
-| `velocity_scale` | 关节速度上限倍率 | 输入值 | 0.8，大于 0 且不超过 1 |
-
-</details>
-
-<details>
-<summary>超时和录制参数</summary>
-
-<a id="table-15"></a>
-
-表 15 超时与录制
-
-| **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
-| --- | --- | --- | --- |
-| `inference_timeout_s` | 单次推理超时 | 输入值 | 3 秒，正数。不会延长轨迹有效期 |
-| `model_startup_timeout_s` | 模型加载超时 | 输入值 | 120 秒，正数 |
-| `emergency_ack_timeout_s` | 机械臂停止回执超时 | 输入值 | 2 秒，正数 |
-| `record_enabled` | 录制会话 | 行为控制项 | `true` 或 `false` |
-| `record_dir` | 录制父目录 | 输出目录 | `outputs/records`，相对路径以启动目录为基准 |
-| `profiling_enabled` | 推理分段计时 | 行为控制项 | `true` 或 `false` |
-| `HANDUMI_ROOT` | 定位录制工具 | 输入环境变量 | 可省略，默认 `/home/scl/work/handumi-sw` |
-| `HANDUMI_PYTHON` | 录制进程解释器 | 输入环境变量 | 可省略，默认 HandUMI 下的 `.venv/bin/python` |
-
-</details>
-
-<a id="sec-5-1"></a>
-
-### 5.1 轨迹调度与限速
+## 5 轨迹调度与限速
 
 [时间戳调度](lerobot_infer/trajectory.py)从最新观测的下一拍开始，每 1/30 秒取一个目标，按当前时间插值。一次只处理一个请求。等待新预测期间，当前轨迹的有效期保持不变。
 
@@ -524,13 +611,13 @@ ros2 topic hz \
 ## 6 异常处理
 
 - **启动失败**。检查 YAML 路径、字段名和类型。只允许传入 `config`，旧的命令行参数会报错。
-- **首块余量不足**。出现 `ACT startup coverage` 时会在首次下发前用新观测重试一次。成功后自动继续，按 `e` 可取消。
-- **轨迹耗尽**。`ACT execution horizon exhausted` 表示新轨迹未及时接续，本轮已结束。检查诊断记录中的观测年龄和推理耗时。50 步约 1.67 秒，首块至少要剩约 833 ms。
+- **首块余量不足**。出现 `Prediction startup coverage` 时会在首次下发前用新观测重试一次。成功后自动继续，按 `e` 可取消。
+- **轨迹耗尽**。`Prediction execution horizon exhausted` 表示新轨迹未及时接续，本轮已结束。检查诊断记录中的观测年龄和推理耗时。50 步约 1.67 秒，首块至少要剩约 833 ms。
 - **机械臂反馈中断**。时间戳模式下，关节反馈间隔或年龄超过 50 ms、关节越限或机械臂指令订阅端丢失时，停止下发并清空轨迹。驱动可能继续执行已接收目标。反馈正常时无法可靠检测单向指令丢失。
 - **恢复待机**。观测同步且订阅端连续就绪 0.5 秒后，两端提示恢复。确认现场后重新按 `s`，从当前实测姿态开始。提前按键不会排队，不会自动恢复。
 - **停止回执超时**。先在控制器上核对状态，再重启节点。
 
-见[控制与反馈检查](lerobot_infer/node.py)和[轨迹调度与限速](#sec-5-1)。
+见[控制与反馈检查](lerobot_infer/node.py)和[轨迹调度与限速](#sec-5)。
 
 <a id="sec-7"></a>
 
@@ -546,14 +633,16 @@ SESSION=/home/scl/work/lerobot_infer/outputs/records/infer_record_YYYYMMDD_HHMMS
 ```
 
 <details>
-<summary>录制目录变量</summary>
+<summary>录制环境与会话变量</summary>
 
-<a id="table-16"></a>
+<a id="table-14"></a>
 
-表 16 Bash 会话参数
+表 14 Bash 会话参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
+| `HANDUMI_ROOT` | 定位录制工具 | 输入环境变量 | 可省略，默认 `/home/scl/work/handumi-sw` |
+| `HANDUMI_PYTHON` | 录制进程解释器 | 输入环境变量 | 可省略，默认 `$HANDUMI_ROOT/.venv/bin/python` |
 | `SESSION` | 保存录制会话路径 | 输入目录 | 无默认值，使用已封口的会话根目录 |
 
 </details>
@@ -573,9 +662,9 @@ cd \
 <details>
 <summary>切换目录参数</summary>
 
-<a id="table-17"></a>
+<a id="table-15"></a>
 
-表 17 `cd` 参数
+表 15 `cd` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -587,19 +676,19 @@ cd \
 
 ```bash
 # 使用原始 JPEG 逐请求回放
-PYTHONPATH=../lerobot_infer/src/lerobot_infer .venv/bin/python -m lerobot_infer.compare_recording \
+PYTHONPATH=../lerobot_infer/src/lerobot_infer ../lerobot_infer/outputs/venv-dp/bin/python -m lerobot_infer.compare_recording \
   "$SESSION" \
   > "$SESSION/replay.jsonl"
 ```
 
-查看 `replay.jsonl` 中逐请求的关节最大误差（rad）、夹爪开度误差和耗时。历史十步预测与新版预测按共同前缀比较。[报告字段](lerobot_infer/compare_recording.py)
+DP 录制在请求中保存 `measured_positions`、`actual_tcp`、`start_tcp`、相对状态和随机种子。仅使用原始 JPEG 回放，可查看逐请求的最大位置误差（m）、旋转测地角（rad）、夹爪绝对误差和耗时。ACT 回放给出关节最大误差（rad）、夹爪开度误差和耗时。历史十步预测与新版预测按共同前缀比较。[报告字段](lerobot_infer/compare_recording.py)
 
 <details>
 <summary>离线回放参数</summary>
 
-<a id="table-18"></a>
+<a id="table-16"></a>
 
-表 18 `compare_recording` 参数
+表 16 `compare_recording` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -617,7 +706,7 @@ PYTHONPATH=../lerobot_infer/src/lerobot_infer .venv/bin/python -m lerobot_infer.
 
 ### 7.2 转换数据集并回放
 
-仅在会话含 `raw/` 且需要验证训练数据时执行。实机录制会对齐 30 FPS 图像、关节角、夹爪开度和已发目标。对齐失败、JPEG 损坏或图像间隔超过 50 ms 时分段，每段至少两帧。转换期间 `raw/` 被锁定，诊断录制仍可继续。
+本节的 `--dataset` 回放适用于 ACT。TCP 实机录制在 `raw/` 中用实测关节角和限速后下发的关节角分别计算 `actual_tcp` 和 `target_tcp`。诊断日志的 `tick.target_tcp` 保留限速前的模型目标。转换后的关节数据缺少原始推理回合的起点，请按第 7.1 节回放 DP。仅在会话含 `raw/` 且需要验证训练数据时执行。实机录制会对齐 30 FPS 图像、关节角、夹爪开度和已发目标。对齐失败、JPEG 损坏或图像间隔超过 50 ms 时分段，每段至少两帧。转换期间 `raw/` 被锁定，诊断录制仍可继续。
 
 ```bash
 # 进入转换工作区
@@ -644,9 +733,9 @@ ros2 run \
 <details>
 <summary>录制转换参数</summary>
 
-<a id="table-19"></a>
+<a id="table-17"></a>
 
-表 19 `ros2 run umi_record convert` 参数
+表 17 `ros2 run umi_record convert` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -670,13 +759,13 @@ cd \
   /home/scl/work/lerobot
 
 # 对比同次会话的 LeRobot 观测
-PYTHONPATH=../lerobot_infer/src/lerobot_infer .venv/bin/python -m lerobot_infer.compare_recording \
+PYTHONPATH=../lerobot_infer/src/lerobot_infer ../lerobot_infer/outputs/venv-dp/bin/python -m lerobot_infer.compare_recording \
   "$SESSION" \
   --dataset "${SESSION%/*}/lerobot_${SESSION##*/}" \
   > "$SESSION/replay_dataset.jsonl"
 ```
 
-数据集回放按时间戳匹配同一回合的观测，跳过回合外、末帧或缺少历史的请求。详见[回放参数](#table-18)。
+数据集回放按时间戳匹配同一回合的观测，跳过回合外、末帧或缺少历史的请求。详见[回放参数](#table-16)。
 
 <a id="sec-8"></a>
 
@@ -704,9 +793,9 @@ colcon test \
 <details>
 <summary>集成测试参数</summary>
 
-<a id="table-20"></a>
+<a id="table-18"></a>
 
-表 20 `colcon test` 专用参数（共用选项见表 2）
+表 18 `colcon test` 专用参数（共用选项见表 2）
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -734,9 +823,9 @@ colcon test-result \
 <details>
 <summary>测试结果参数</summary>
 
-<a id="table-21"></a>
+<a id="table-19"></a>
 
-表 21 `colcon test-result` 参数
+表 19 `colcon test-result` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -753,8 +842,13 @@ colcon test-result \
 </details>
 
 ```bash
+# 在 CUDA 环境中用模板权重对比原生 LeRobot 和优化推理，无需启动 ROS
+LEROBOT_DP_CONFIG="$PWD/src/lerobot_infer/config/dp_tcp.yaml" HF_HUB_OFFLINE=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD/src/lerobot_infer" \
+  outputs/venv-dp/bin/python -m pytest -q src/lerobot_infer/test/test_policy_checkpoint.py
+
 # 在含 PyArrow 的解释器中补测回放
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python -m pytest \
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python -m pytest \
   -q \
   src/lerobot_infer/test/test_compare_recording.py
 ```
@@ -762,9 +856,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/w
 <details>
 <summary>回放测试参数</summary>
 
-<a id="table-22"></a>
+<a id="table-20"></a>
 
-表 22 回放测试参数
+表 20 回放测试参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -779,24 +873,24 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/w
 
 ### 8.2 Jetson 后端对比
 
-在 Jetson 的推理工作区根目录执行。示例使用合成输入，请替换模型路径。测试录制帧时可加 `--dataset /数据集目录`，状态维度须与检查点一致。仅测试 PyTorch 时省略 `--export-path`。
+在 Jetson 的推理工作区根目录执行。以下为 ACT 示例，使用合成输入，请替换模型路径。测试录制帧时可加 `--dataset /数据集目录`，状态维度须与检查点一致。仅测试 PyTorch 时省略 `--export-path`。
 
 ```bash
 # 用相同输入比较 PyTorch 和两个 TensorRT 引擎
-PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/lerobot_infer/test/smoke_backends.py \
+PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python src/lerobot_infer/test/smoke_backends.py \
   --checkpoint-path /模型目录/pretrained_model \
   --export-path /对应的单帧七维导出包 \
   --frames=4
 ```
 
-输出包含各后端耗时和 TensorRT 相对 PyTorch 的最大关节角误差。PyTorch 输出为 50 × 7 或 50 × 8。单帧七维模型与 TensorRT 对比前 10 步，FP32 误差超过 0.1° 时判失败。多帧或八维模型跳过 TensorRT。见[测试脚本](test/smoke_backends.py)。
+输出包含各后端耗时和 TensorRT 相对 PyTorch 的最大关节角误差。ACT PyTorch 输出为 50 × 7 或 50 × 8，DP 测试时将 `--checkpoint-path` 和 `--export-path` 换成 `--config src/lerobot_infer/config/dp_tcp.yaml`。单帧七维模型与 TensorRT 对比前 10 步，FP32 误差超过 0.1° 时判失败。多帧或八维模型跳过 TensorRT。见[测试脚本](test/smoke_backends.py)。
 
 <details>
 <summary>后端对比参数</summary>
 
-<a id="table-23"></a>
+<a id="table-21"></a>
 
-表 23 `smoke_backends.py` 参数
+表 21 `smoke_backends.py` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -804,7 +898,8 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 | `--dataset` | 指定本地 LeRobot 数据集 | 输入目录 | 省略时使用合成图像和零关节角。录制数据须含 `observation.images.right_wrist` 和 `observation.state` |
 | `--frames` | 指定取帧数 | 输入值 | 默认 1，正整数 |
 | `--device` | 指定推理设备 | 输入值 | 默认 `cuda:0`，支持 CUDA 设备。`cpu` 只跑 PyTorch |
-| `--checkpoint-path` | 指定 PyTorch 检查点 | 输入目录 | 必填，目录格式见表 13 |
+| `--checkpoint-path` | 指定 ACT PyTorch 检查点 | 输入目录 | 与 `--config` 二选一，支持模型目录、含 `pretrained_model` 或 `last/pretrained_model` 的目录 |
+| `--config` | 按仅预测 YAML 测试指定后端 | 输入文件 | 与 `--checkpoint-path` 二选一，设备和导出包由 YAML 指定 |
 | `--export-path` | 指定 TensorRT 模型包 | 输入目录 | 可选，仅对比单帧七维模型 |
 | `-h`、`--help` | 显示帮助 | 标准输出 | 默认关闭 |
 
@@ -824,7 +919,7 @@ source \
 
 ```bash
 # 指定完整的仅预测配置
-CONFIG="$PWD/src/lerobot_infer/config/t4_control.yaml"
+CONFIG="$PWD/src/lerobot_infer/config/act_joints.yaml"
 
 # 使用已启动设备的实时观测
 python3 src/lerobot_infer/test/predict_only.py \
@@ -837,9 +932,9 @@ python3 src/lerobot_infer/test/predict_only.py \
 <details>
 <summary>定长预测参数</summary>
 
-<a id="table-24"></a>
+<a id="table-22"></a>
 
-表 24 `predict_only.py` 参数
+表 22 `predict_only.py` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -866,9 +961,9 @@ ros2 run \
 <details>
 <summary>统计分析参数</summary>
 
-<a id="table-25"></a>
+<a id="table-23"></a>
 
-表 25 `analyze_inference` 参数
+表 23 `analyze_inference` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -887,7 +982,7 @@ ros2 run \
 
 ```bash
 # 保存每次推理的预测和耗时
-PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/lerobot_infer/test/benchmark_act.py \
+PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python src/lerobot_infer/test/benchmark_act.py \
   --config "$CONFIG" \
   --session "$SESSION" \
   --output outputs/act_timing.jsonl
@@ -896,9 +991,9 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 <details>
 <summary>离线计时参数</summary>
 
-<a id="table-26"></a>
+<a id="table-24"></a>
 
-表 26 `benchmark_act.py` 参数
+表 24 `benchmark_act.py` 参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
@@ -919,9 +1014,9 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 
 见[推理节点](lerobot_infer/node.py)。
 
-<a id="table-27"></a>
+<a id="table-25"></a>
 
-表 27 提供的服务
+表 25 提供的服务
 
 | **ROS 2 服务** | **描述** | **类型** |
 | --- | --- | --- |
@@ -930,17 +1025,18 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 | `/lerobot_infer/emergency_stop` | 停止并锁定推理。真机模式发布轨迹停止指令并等待驱动回执。 | `std_srvs/srv/Trigger` |
 | `/lerobot_infer/clear_emergency_stop` | 解除推理锁定并回到待机，需再次调用开始服务。 | `std_srvs/srv/Trigger` |
 | `/lerobot_infer/set_initial_pose` | 真机待机且有新鲜反馈时，将当前七轴关节角存入控制器。 | `std_srvs/srv/Trigger` |
-| `/lerobot_infer/return_home` | 真机有新鲜关节反馈且无急停或其他位姿操作时，停止推理。发送夹爪全开目标，收到开度至少 98% 的新反馈后再回位。模型未就绪、夹爪不可用或 3 秒内未确认张开时不回位。八维模型只打开所选夹爪。 | `std_srvs/srv/Trigger` |
-| `/lerobot_infer/set_gripper_open` | 真机夹爪可用时，`{data: true}` 打开，`{data: false}` 闭合。八维模型推理运行时由模型控制夹爪。 | `std_srvs/srv/SetBool` |
+| `/lerobot_infer/return_home` | 真机有新鲜关节反馈且无急停或其他位姿操作时，停止推理。发送夹爪全开目标，收到开度至少 98% 的新反馈后再回位。模型未就绪、夹爪不可用或 3 秒内未确认张开时不回位。带夹爪的策略只打开所选夹爪。 | `std_srvs/srv/Trigger` |
+| `/lerobot_infer/set_gripper_open` | 真机夹爪可用时，`{data: true}` 打开，`{data: false}` 闭合。带夹爪的策略运行时由模型控制夹爪。 | `std_srvs/srv/SetBool` |
 
-<a id="table-28"></a>
+<a id="table-26"></a>
 
-表 28 发布的话题
+表 26 发布的话题
 
 | **话题** | **消息类型** | **用途** |
 | --- | --- | --- |
 | `/lerobot_infer/predicted_joint_states` | `sensor_msgs/msg/JointState` | 推理期间发布七轴预测关节角，单位 rad。 |
-| `/lerobot_infer/predicted_gripper_opening` | `std_msgs/msg/Float32` | 发布八维模型的预测夹爪开度，范围 0 到 1。 |
+| `/lerobot_infer/predicted_tcp_pose` | `geometry_msgs/msg/PoseStamped` | TCP 模型的抓取中心目标，坐标系 `base_link`，单位 m，四元数 xyzw。 |
+| `/lerobot_infer/predicted_gripper_opening` | `std_msgs/msg/Float32` | 发布带夹爪策略的预测开度，范围 0 到 1。 |
 | `/lerobot_infer/feedback_notice` | `std_msgs/msg/String` | 向键盘终端发送反馈中断和恢复待机提示。 |
 | `/rm_driver/movej_cmd` | `rm_ros_interfaces/msg/Movej` | 真机。`movej` 模式发送限速后的七轴目标关节角（rad），由驱动立即规划并以非阻塞模式执行。 |
 | `/rm_driver/movej_canfd_cmd` | `rm_ros_interfaces/msg/Jointpos` | 真机。`canfd` 模式透传限速后的七轴目标关节角（rad），使用低跟随。 |
@@ -949,9 +1045,9 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 | `/motion_control/right_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 八维模式的右侧夹爪目标，带右侧反馈代次。 |
 | `/rm_driver/move_stop_cmd` | `std_msgs/msg/Empty` | 真机轨迹停止请求。 |
 
-<a id="table-29"></a>
+<a id="table-27"></a>
 
-表 29 订阅的话题
+表 27 订阅的话题
 
 | **话题** | **消息类型** | **用途** |
 | --- | --- | --- |
@@ -976,27 +1072,25 @@ PYTHONPATH="$PWD/src/lerobot_infer" /home/scl/work/lerobot/.venv/bin/python src/
 - [表 3 `rm75_dex1.launch.py` 参数](#table-3)
 - [表 4 相机 YAML 配置（启用腕相机时生效）](#table-4)
 - [表 5 `ros2 launch` 通用参数](#table-5)
-- [表 6 运行模式与模型选择](#table-6)
-- [表 7 推理启动参数](#table-7)
-- [表 8 ros2 run 参数](#table-8)
-- [表 9 键盘按键（小写，无需回车）](#table-9)
-- [表 10 `ros2 service call` 参数](#table-10)
-- [表 11 `ros2 topic echo` 参数](#table-11)
-- [表 12 ros2 topic hz 参数](#table-12)
-- [表 13 模型与输入](#table-13)
-- [表 14 轨迹和控制](#table-14)
-- [表 15 超时与录制](#table-15)
-- [表 16 Bash 会话参数](#table-16)
-- [表 17 `cd` 参数](#table-17)
-- [表 18 `compare_recording` 参数](#table-18)
-- [表 19 `ros2 run umi_record convert` 参数](#table-19)
-- [表 20 `colcon test` 专用参数（共用选项见表 2）](#table-20)
-- [表 21 `colcon test-result` 参数](#table-21)
-- [表 22 回放测试参数](#table-22)
-- [表 23 `smoke_backends.py` 参数](#table-23)
-- [表 24 `predict_only.py` 参数](#table-24)
-- [表 25 `analyze_inference` 参数](#table-25)
-- [表 26 `benchmark_act.py` 参数](#table-26)
-- [表 27 提供的服务](#table-27)
-- [表 28 发布的话题](#table-28)
-- [表 29 订阅的话题](#table-29)
+- [表 6 ACT 推理参数](#table-6)
+- [表 7 DP TCP 相对位姿推理参数](#table-7)
+- [表 8 推理启动参数](#table-8)
+- [表 9 ros2 run 参数](#table-9)
+- [表 10 键盘按键（小写，无需回车）](#table-10)
+- [表 11 `ros2 service call` 参数](#table-11)
+- [表 12 `ros2 topic echo` 参数](#table-12)
+- [表 13 ros2 topic hz 参数](#table-13)
+- [表 14 Bash 会话参数](#table-14)
+- [表 15 `cd` 参数](#table-15)
+- [表 16 `compare_recording` 参数](#table-16)
+- [表 17 `ros2 run umi_record convert` 参数](#table-17)
+- [表 18 `colcon test` 专用参数（共用选项见表 2）](#table-18)
+- [表 19 `colcon test-result` 参数](#table-19)
+- [表 20 回放测试参数](#table-20)
+- [表 21 `smoke_backends.py` 参数](#table-21)
+- [表 22 `predict_only.py` 参数](#table-22)
+- [表 23 `analyze_inference` 参数](#table-23)
+- [表 24 `benchmark_act.py` 参数](#table-24)
+- [表 25 提供的服务](#table-25)
+- [表 26 发布的话题](#table-26)
+- [表 27 订阅的话题](#table-27)

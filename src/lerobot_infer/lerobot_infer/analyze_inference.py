@@ -41,7 +41,8 @@ def observation_stats(events, results, ticks):
     if not requests:
         return {}
     offsets = [e["feedback_offsets_ns"] for e in requests if e.get("feedback_offsets_ns")]
-    measured = [e["positions"][JOINT_COUNT] for e in requests if len(e.get("positions", [])) > JOINT_COUNT]
+    measurements = [e.get("measured_positions", e.get("positions", [])) for e in requests]
+    measured = [q[JOINT_COUNT] for q in measurements if len(q) > JOINT_COUNT]
     deltas = [max(abs(a - b) for a, b in zip(t["target"][:JOINT_COUNT], t["current"]))
               for t in ticks if t.get("current")]
     return {

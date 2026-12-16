@@ -1,17 +1,16 @@
-"""Compare online ACT chunks with offline predictions on the corresponding inputs."""
+"""Compare online policy chunks with offline predictions on the corresponding inputs."""
 
 import argparse
 import json
 import sys
 from contextlib import redirect_stdout
-from dataclasses import fields
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
 from .config import IMAGE_KEY, JOINT_COUNT
-from .model import ActModel, ModelSettings
+from .model import ModelSettings, create_model
 from .protocol import window_inputs
 from .recording import read_history, recorded_window
 
@@ -61,14 +60,18 @@ def read_events(diagnostics):
 
 
 def replay_settings(settings, args):
-    options = {f.name: settings[f.name] for f in fields(ModelSettings) if f.name in settings}
+    options = dict(settings)
+    if options.get("policy_type") == "diffusion":
+        # 旧版录制固定使用完整的 100 步 DDPM。
+        options.setdefault("dp_num_inference_steps", 100)
     if args.checkpoint_path:
         options.update(checkpoint_path=args.checkpoint_path, backend="torch")
     if args.device:
         options["device"] = args.device
         if args.device == "cpu":
             options["torch_precision"] = "fp32"
-    return ModelSettings(**options)
+            options["dp_optimize"] = False
+    return ModelSettings.from_params(options)
 
 
 def _window_frames(request, steps, mapping, raw_frame):
@@ -97,13 +100,24 @@ def dataset_inputs(data, index, state_dim):
     return state, rgb
 
 
-def compare_actions(actions, actual, state_dim, request_id, parser):
+def compare_actions(actions, actual, state_dim, request_id, parser, action_space="joint"):
     if actions is None:
         return {"offline_actions": actual}
 
     online = np.asarray(actions)
     if online.ndim != 2 or online.shape[1] != state_dim or not 0 < len(online) <= len(actual):
         parser.error(f"Incompatible recorded action shape {online.shape} for request {request_id}")
+
+    if action_space == "episode_start_tcp":
+        import torch
+        from lerobot.utils.umi_evaluation import action_errors
+
+        errors = action_errors(torch.from_numpy(online[None]), torch.tensor([actual[:len(online)]], dtype=torch.float64))
+        return {
+            "compared_steps": len(online), "position_max_m": errors["position_m"].max().item(),
+            "rotation_max_rad": errors["rotation_rad"].max().item(),
+            "gripper_max_abs": errors["gripper"].max().item(),
+        }
 
     delta = np.abs(np.asarray(actual[:len(online)]) - online)
     joints = delta[:, :JOINT_COUNT]
@@ -136,6 +150,8 @@ def main():
     episodes = [e for e in events if e["kind"] == "episode"]
     mapping = {}
     if args.dataset:
+        if any(start["settings"].get("action_space") == "episode_start_tcp" for start in starts.values()):
+            parser.error("TCP replay needs the original episode-start frame. Use diagnostics without --dataset.")
         mapping = raw_frames(args.session, episodes, requests)
         data = converted_dataset(args.dataset, episodes)
     model = loaded_settings = None
@@ -176,12 +192,17 @@ def main():
             # Release the previous model before allocating the next one on the GPU.
             model = None
             with redirect_stdout(sys.stderr):
-                model = ActModel(settings)
+                model = create_model(settings)
                 if settings.model_warmup_steps:
                     model.warmup(settings.model_warmup_steps)
             loaded_settings = settings
         if model.state_dim != len(request["positions"]):
             parser.error(f"Model dimension {model.state_dim} differs from request {request_id}")
+        if settings.adapter.requires_seed:
+            if type(request.get("seed")) is not int:
+                parser.error(f"Missing {settings.policy_type} seed for request {request_id}")
+            model.prepare_request(request)
+            report["seed"] = request["seed"]
         steps = model.n_obs_steps
         report["n_obs_steps"] = steps
         try:
@@ -209,7 +230,8 @@ def main():
             print(json.dumps(dict(report, offline_error=str(exc))))
             continue
         report["offline_ms"] = (perf_counter() - started) * 1000
-        report.update(compare_actions(result.get("actions"), actual, model.state_dim, request_id, parser))
+        report.update(compare_actions(result.get("actions"), actual, model.state_dim,
+                                      request_id, parser, settings.action_space))
         print(json.dumps(report, allow_nan=False))
 
 

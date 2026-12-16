@@ -24,7 +24,7 @@ def _launch(context):
     params = _parameters(context)
     model_key = "checkpoint_path" if params["backend"] == "torch" else "export_path"
     summary = " ".join(f"{k}={params[k]}" for k in (
-        "config_path", model_key, "control_enabled", "execution_mode", "replan_steps", "max_execution_steps",
+        "config_path", "policy_type", "action_space", model_key, "control_enabled", "execution_mode", "replan_steps", "max_execution_steps",
     ))
     # Preserve strings that resemble YAML numbers or booleans.
     typed = {k: ParameterValue(v, value_type=str) if isinstance(v, str) else v for k, v in params.items()}

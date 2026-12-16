@@ -1,0 +1,68 @@
+# RM75B 关节空间的 ACT 实机控制配置，启动后处于待机状态，按小写 s 开始。
+# 使用 ACT（Action Chunking with Transformers）策略预测动作序列，另支持 diffusion。
+policy_type: act
+# 状态与动作使用关节空间语义（机械臂 7 轴关节角，ACT 模型使用 joint）。
+action_space: joint
+# 使用 PyTorch 后端加载模型并执行推理（另支持 tensorrt，但 timestamp 模式仅支持 torch）。
+backend: torch
+# 模型子进程使用的 Python 解释器路径，须可执行且环境内已安装推理依赖。
+worker_python: /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python
+# 推理计算设备，此处使用第 0 张 CUDA 显卡（支持 cuda / cuda:编号，仅预测 FP32 可用 cpu）。
+device: cuda:0
+# PyTorch 模型权重目录（torch 后端必填），支持直接指向 pretrained_model，并从中读取 config.json 的 n_obs_steps。
+checkpoint_path: "/home/scl/work/lerobot_infer/outputs/checkpoints/act_rm75b_pick_joints_20261215_163727_672493676/checkpoints/best/pretrained_model"
+# PyTorch 推理精度，当前使用 32 位浮点 fp32（CUDA 下也可选 fp16）。
+torch_precision: fp32
+# TensorRT 完整导出包路径（仅 tensorrt 后端必填），当前使用 PyTorch 留空即可。
+export_path: ""
+# TensorRT 引擎精度（fp32 或 fp16），当前 PyTorch 后端不使用此项。
+trt_precision: fp32
+# 模型加载后先运行 5 次预热推理（非负整数），减少正式推理首帧延迟。
+model_warmup_steps: 5
+# 在推理间隙保持 CUDA 设备活跃（空闲时每 250 ms 执行轻量操作），降低唤醒延迟但略增待机功耗。
+cuda_keepalive: true
+
+# 机械臂动作标签来源；ACT 关节空间策略固定使用目标指令 command。
+arm_action_source: command
+# 夹爪动作标签来源，取未来时刻实测开度 future_state（ACT 另支持 command）。
+gripper_action_source: future_state
+# 首个动作标签相对观测时刻的偏移步数，当前仅支持 1（对应观测后的下一采样步）。
+action_offset_steps: 1
+# 指定模型使用的夹爪电机 ID：1 表示左侧夹爪，0 表示右侧夹爪。
+gripper_motor_id: 1
+
+# 轨迹调度模式；timestamp 从观测时间起按时间戳插值执行（实机推荐，仅支持 torch），另可选 fifo。
+execution_mode: timestamp
+# 每次推理输出 50 步动作序列，PyTorch ACT 模型固定要求为 50 步。
+prediction_steps: 50
+# 预测轨迹采样帧率（Hz），当前固定为 30，即相邻动作间隔约 33.3 ms。
+trajectory_fps: 30
+# 控制循环运行频率（Hz），当前固定为每秒执行 30 次。
+control_frequency: 30
+# 时间戳模式下的最短重规划间隔步数（正整数且须小于 max_execution_steps），每推进 16 步请求新预测。
+replan_steps: 16
+# 单段预测轨迹最多允许执行的步数，须满足 replan_steps < max_execution_steps <= prediction_steps（ACT 上限 50）。
+max_execution_steps: 50
+
+# 启用实机控制；设为 true 后按小写 s 将实际下发运动目标，仅预测验证时改为 false。
+control_enabled: true
+# 机械臂指令下发模式；canfd 为低跟随透传，另可选 movej 逐点规划。
+arm_command_mode: canfd
+# 关节超速时的限速模式；uniform 按统一比例缩放七轴目标位移，另可选 per_joint 逐轴裁剪。
+velocity_limit_mode: uniform
+# 关节速度上限倍率，取值范围 (0, 1]，0.8 表示限制为各关节额定最大速度的 80%。
+velocity_scale: 0.8
+
+# 单次推理超时时间（秒，须为正数）；增大此值不会延长当前轨迹的有效期。
+inference_timeout_s: 3.0
+# 启动模型子进程后等待模型就绪的超时时间（秒，须为正数）。
+model_startup_timeout_s: 120.0
+# 发送急停请求后等待机械臂停止回执的超时时间（秒，须为正数）。
+emergency_ack_timeout_s: 2.0
+
+# 是否启用回合数据录制（true/false），开启后保存观测与动作数据供离线回放分析。
+record_enabled: true
+# 录制文件的保存父目录，使用相对路径时以启动时的工作目录为基准。
+record_dir: outputs/records
+# 是否启用各阶段耗时统计（true/false），用于分析推理与控制延迟。
+profiling_enabled: true

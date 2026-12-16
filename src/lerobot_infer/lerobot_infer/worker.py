@@ -1,5 +1,6 @@
 """Bridge Python runtimes with one in-flight request."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import os
 from pathlib import Path
@@ -21,24 +22,37 @@ class Worker:
         env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
         child_read, parent_write = os.pipe()
         parent_read, child_write = os.pipe()
+        self.image_writer = None
+        self.image_send = None
+        optimized = settings.policy_type == "diffusion" and settings.dp_optimize
+        if optimized:
+            image_read, image_write = os.pipe()
+            options.append(f"--image-fd={image_read}")
         try:
             self.process = subprocess.Popen(
                 [interpreter, "-m", "lerobot_infer.model_worker", str(child_read), str(child_write), *options],
                 env=env,
-                pass_fds=(child_read, child_write),
+                pass_fds=(child_read, child_write, image_read) if optimized else (child_read, child_write),
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
             )
         except BaseException:
             os.close(parent_read)
             os.close(parent_write)
+            if optimized:
+                os.close(image_write)
             raise
         finally:
             os.close(child_read)
             os.close(child_write)
+            if optimized:
+                os.close(image_read)
+        if optimized:
+            self.image_writer = os.fdopen(image_write, "wb", buffering=0)
+            self.image_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dp-prefetch")
         self.reader = os.fdopen(parent_read, "rb")
         self.writer = os.fdopen(parent_write, "wb")
-        self.thread = Thread(target=self._run, name="act-worker-io", daemon=True)
+        self.thread = Thread(target=self._run, name="policy-worker-io", daemon=True)
         self.thread.start()
 
     def _run(self):
@@ -56,6 +70,21 @@ class Worker:
                     self.outbox.put(response)
         except (OSError, EOFError, ValueError) as exc:
             self.outbox.put({"kind": "fatal", "message": str(exc)})
+
+    def prefetch(self, jpeg):
+        # 仅作推测性预取。独立管道忙时跳过，完整请求始终携带原图。
+        if self.image_writer is None:
+            return
+        if self.image_send is not None:
+            if not self.image_send.done():
+                return
+            if self.image_send.exception() is not None:
+                # 预取失败时仍由常规请求解码两帧，避免向损坏的管道继续写入。
+                self.image_sender.shutdown()
+                self.image_writer.close()
+                self.image_writer = None
+                return
+        self.image_send = self.image_sender.submit(send, self.image_writer, {}, jpeg)
 
     def submit(self, metadata, jpeg):
         self.inbox.put_nowait((metadata, jpeg))
@@ -75,3 +104,6 @@ class Worker:
                 self.process.kill()
                 self.process.wait()
         self.thread.join(timeout=1)
+        if self.image_writer is not None:
+            self.image_sender.shutdown()
+            self.image_writer.close()

@@ -1,7 +1,6 @@
 """Replay recorded JPEGs or held-out frames through the actual worker, without ROS."""
 
 import argparse
-from dataclasses import fields
 import json
 import math
 from pathlib import Path
@@ -62,7 +61,7 @@ def main():
         parser.error("Idle time must be finite and nonnegative")
     path = args.config.expanduser().resolve()
     params = load_config(path, prediction_only=True)
-    worker = Worker(params["worker_python"], ModelSettings(**{f.name: params[f.name] for f in fields(ModelSettings)}))
+    worker = Worker(params["worker_python"], ModelSettings.from_params(params))
     try:
         ready = worker.outbox.get(timeout=params["model_startup_timeout_s"])
         if ready["kind"] != "ready" or ready["state_dim"] != 8 or ready["steps"] != 50:

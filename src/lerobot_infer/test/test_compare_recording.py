@@ -68,7 +68,7 @@ def test_compare_recording_dataset_frame_preserves_rgb(tmp_path, monkeypatch, ca
             np.testing.assert_array_equal(rgb, expected)
             return [[0.0] * 8]
 
-    monkeypatch.setattr(compare_recording, "ActModel", Model)
+    monkeypatch.setattr(compare_recording, "create_model", Model)
     monkeypatch.setattr(compare_recording, "converted_dataset", lambda *_: Dataset())
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path), "--dataset", str(tmp_path / "derived")])
     compare_recording.main()
@@ -105,7 +105,7 @@ def test_compare_original_jpeg_does_not_read_raw(tmp_path, monkeypatch, capsys, 
             assert image == jpeg
             return [[0.0] * 8]
 
-    monkeypatch.setattr(compare_recording, "ActModel", lambda _settings: Model())
+    monkeypatch.setattr(compare_recording, "create_model", lambda _settings: Model())
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path)])
     compare_recording.main()
     report = json.loads(capsys.readouterr().out)
@@ -126,7 +126,7 @@ def test_compare_legacy_ten_step_recording(tmp_path, monkeypatch, capsys):
     ]
     (diagnostics / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     model = SimpleNamespace(state_dim=8, n_obs_steps=1, predict=lambda *_: [[0.] * 8] * 10 + [[1.] * 8] * 40)
-    monkeypatch.setattr(compare_recording, "ActModel", lambda _: model)
+    monkeypatch.setattr(compare_recording, "create_model", lambda _: model)
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path)])
     compare_recording.main()
     report = json.loads(capsys.readouterr().out)
@@ -164,7 +164,7 @@ def test_dataset_window_replay(tmp_path, monkeypatch, capsys, history, expected)
     monkeypatch.setattr(compare_recording, "raw_frames", lambda *_: mapping)
     monkeypatch.setattr(compare_recording, "converted_dataset", lambda *_: data)
     monkeypatch.setattr(compare_recording, "dataset_inputs", dataset_inputs)
-    monkeypatch.setattr(compare_recording, "ActModel", lambda _: model)
+    monkeypatch.setattr(compare_recording, "create_model", lambda _: model)
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path), "--dataset", str(tmp_path)])
     compare_recording.main()
     report = json.loads(capsys.readouterr().out)
@@ -196,7 +196,7 @@ def test_multiframe_replay_rejects_sparse_legacy_request(tmp_path, monkeypatch, 
         return [[0.] * 7]
 
     model = SimpleNamespace(state_dim=7, n_obs_steps=2, predict=predict)
-    monkeypatch.setattr(compare_recording, "ActModel", lambda _: model)
+    monkeypatch.setattr(compare_recording, "create_model", lambda _: model)
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path)])
     compare_recording.main()
     first, second = map(json.loads, capsys.readouterr().out.splitlines())
@@ -232,7 +232,7 @@ def test_replay_loads_and_warms_only_when_settings_change(tmp_path, monkeypatch,
         def predict(self, positions, jpeg):
             return [positions]
 
-    monkeypatch.setattr(compare_recording, "ActModel", Model)
+    monkeypatch.setattr(compare_recording, "create_model", Model)
     monkeypatch.setattr(sys, "argv", ["compare_recording", str(tmp_path)])
     compare_recording.main()
     assert len(capsys.readouterr().out.splitlines()) == 3
@@ -247,3 +247,16 @@ def test_replay_loads_and_warms_only_when_settings_change(tmp_path, monkeypatch,
     assert not calls
     assert [json.loads(line)["skipped"] for line in capsys.readouterr().out.splitlines()] == [
         "terminal_frame", "outside_raw_episode", "outside_raw_episode"]
+
+
+def test_recorded_ddpm_schedule_and_cpu_override():
+    options = dict(backend="torch", checkpoint_path="dp", export_path="", trt_precision="fp32",
+                   device="cuda:0", policy_type="diffusion", action_space="episode_start_tcp")
+    args = SimpleNamespace(checkpoint_path=None, device=None)
+    old = compare_recording.replay_settings(options, args)
+    assert not old.dp_optimize and old.dp_num_inference_steps == 100
+    options.update(dp_optimize=True, dp_num_inference_steps=25)
+    assert compare_recording.replay_settings(options, args).dp_optimize
+    args.device = "cpu"
+    cpu = compare_recording.replay_settings(options, args)
+    assert not cpu.dp_optimize and cpu.dp_num_inference_steps == 25

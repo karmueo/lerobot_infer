@@ -3,7 +3,17 @@ from pathlib import Path
 
 _ROOT = "/home/scl/work/lerobot"
 
+# 旧版完整 ACT 配置没有这些字段，硬件和调度参数仍需逐项填写。
+MODEL_DEFAULTS = {
+    "dp_optimize": False,
+    "dp_num_inference_steps": 50,
+    "policy_type": "act",
+    "action_space": "joint",
+    "robot_tcp_calibration": "",
+}
+
 PARAMETERS = {
+    **MODEL_DEFAULTS,
     "backend": "torch",
     "checkpoint_path": "",
     "export_path": "",
@@ -43,6 +53,7 @@ IMAGE_SHAPE = (3, 1080, 1920)
 ACTION_STEPS = 10
 PREFETCH_STEPS = ACTION_STEPS // 2
 CHUNK_SIZE = 50
+DP_ACTION_STEPS = 8
 PERIOD = 1 / 30
 FEEDBACK_AGE = 0.25
 SYNC_SLOP_NS = 50_000_000
@@ -51,11 +62,16 @@ POSITION_LIMITS = (3.1, 2.268, 3.1, 2.355, 3.1, 2.233, 6.28)
 JOINT_SPEEDS = (3.14, 3.14, 3.92, 3.92, 3.92, 3.92, 3.92)
 
 
+def expected_output_steps(params):
+    """TensorRT exports return only the executable prefix of the ACT chunk."""
+    return ACTION_STEPS if params["backend"] == "tensorrt" else params["prediction_steps"]
+
+
 def checkpoint_dir(path: Path) -> Path:
     for candidate in (path, path / "pretrained_model", path / "last" / "pretrained_model"):
         if (candidate / "config.json").is_file() and (candidate / "model.safetensors").is_file():
             return candidate
-    raise FileNotFoundError(f"No ACT checkpoint found at {path}")
+    raise FileNotFoundError(f"No LeRobot checkpoint found at {path}")
 
 
 def load_config(path, *, prediction_only=False):
@@ -87,6 +103,7 @@ def load_config(path, *, prediction_only=False):
                 params[name] = item
         finally:
             loader.dispose()
+        params = {**MODEL_DEFAULTS, **params}
         missing = PARAMETERS.keys() - params.keys()
         if missing:
             raise ValueError(f"Missing parameters: {', '.join(sorted(missing))}")
@@ -98,20 +115,44 @@ def load_config(path, *, prediction_only=False):
         raise ValueError(f"{path}: {exc}") from exc
 
 
+def validate_dp_options(optimize, steps, device, *, train_steps=100):
+    if type(steps) is not int or not 1 <= steps <= train_steps:
+        raise ValueError(f"dp_num_inference_steps must be an integer in [1, {train_steps}]")
+    if optimize and not device.startswith("cuda"):
+        raise ValueError("dp_optimize requires CUDA")
+
+
 def validate_execution(params):
     if params["execution_mode"] not in ("fifo", "timestamp"):
         raise ValueError("Select execution_mode fifo/timestamp")
     if params["velocity_limit_mode"] not in ("per_joint", "uniform"):
         raise ValueError("Select velocity_limit_mode per_joint/uniform")
-    if (params["arm_action_source"] != "command"
-            or params["gripper_action_source"] not in ("unspecified", "command", "future_state")
-            or params["action_offset_steps"] != 1):
-        raise ValueError("Expected next-frame joint commands and a known gripper label type")
+    policy = params["policy_type"]
+    space = params["action_space"]
+    if policy == "act" and space == "joint":
+        if (params["arm_action_source"] != "command"
+                or params["gripper_action_source"] not in ("unspecified", "command", "future_state")):
+            raise ValueError("Expected joint commands and a known gripper label type")
+        if params["prediction_steps"] != CHUNK_SIZE:
+            raise ValueError("Expected 50 ACT predictions")
+    elif policy == "diffusion" and space == "episode_start_tcp":
+        validate_dp_options(params["dp_optimize"], params["dp_num_inference_steps"], params["device"])
+        if params["backend"] != "torch":
+            raise ValueError("TCP diffusion requires PyTorch")
+        if params["prediction_steps"] != DP_ACTION_STEPS:
+            raise ValueError(f"Expected {DP_ACTION_STEPS} executable TCP predictions")
+        if not params["robot_tcp_calibration"].strip():
+            raise ValueError("TCP requires robot_tcp_calibration")
+        if any(params[k] != "future_state" for k in ("arm_action_source", "gripper_action_source")):
+            raise ValueError("TCP and gripper labels must both use future_state")
+    else:
+        raise ValueError(f"Unsupported policy_type/action_space: {policy}/{space}")
+    if params["action_offset_steps"] != 1:
+        raise ValueError("Only next-frame targets are supported")
     if params["trajectory_fps"] != 30 or params["control_frequency"] != 30:
         raise ValueError("Only 30 Hz observations and control are supported")
-    if (params["prediction_steps"] != CHUNK_SIZE
-            or not 1 <= params["replan_steps"] < params["max_execution_steps"] <= CHUNK_SIZE):
-        raise ValueError("Expected 50 ACT predictions and replan_steps < max_execution_steps <= 50")
+    if not 1 <= params["replan_steps"] < params["max_execution_steps"] <= params["prediction_steps"]:
+        raise ValueError("Expected 1 <= replan_steps < max_execution_steps <= prediction_steps")
     if params["model_warmup_steps"] < 0:
         raise ValueError("Warmup count must be nonnegative")
     if params["execution_mode"] == "timestamp" and params["backend"] != "torch":

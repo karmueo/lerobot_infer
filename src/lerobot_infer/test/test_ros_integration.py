@@ -17,23 +17,31 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.task import Future
+from geometry_msgs.msg import PoseStamped
 from rm_ros_interfaces.msg import Dex1Opening
 from sensor_msgs.msg import CompressedImage, JointState
 from std_msgs.msg import Bool, Empty, Float32, Header, String
 from std_srvs.srv import SetBool, Trigger
 
-from lerobot_infer.config import PARAMETERS, ACTION_STEPS, CHUNK_SIZE, JOINT_COUNT, JOINT_NAMES, PREFETCH_STEPS
+from lerobot_infer.config import PARAMETERS, ACTION_STEPS, CHUNK_SIZE, IMAGE_KEY, JOINT_COUNT, JOINT_NAMES, PREFETCH_STEPS
 from lerobot_infer.node import InferNode
 from lerobot_infer.recording import Recorder
 
 
 class FakeWorker:
-    def __init__(self, state_dim, steps):
+    def __init__(self, state_dim, steps, tcp=False):
         self.process = self
         self.outbox = Queue()
         self.steps = steps
-        self.outbox.put({"kind": "ready", "state_dim": state_dim, "steps": self.steps, "n_obs_steps": 1})
+        self.ready = dict(kind="ready", state_dim=state_dim, action_dim=state_dim, steps=steps,
+                          n_obs_steps=2 if tcp else 1, policy_type="diffusion" if tcp else "act",
+                          action_space="episode_start_tcp" if tcp else "joint",
+                          uses_gripper=tcp or state_dim == 8, image_keys=[IMAGE_KEY])
+        self.outbox.put(self.ready)
         self.requests = []
+
+    def prefetch(self, jpeg):
+        self.prefetched = jpeg
 
     def poll(self):
         return None
@@ -65,6 +73,9 @@ class RosGraph:
         self.commands, self.predictions, self.move_stops = [], [], []
         self.aggregate_gripper, self.selected_gripper = [], []
         self.gripper_predictions = []
+        self.tcp_predictions = []
+        self.robot.create_subscription(PoseStamped, "/lerobot_infer/predicted_tcp_pose", self.tcp_predictions.append, 10)
+        self.uses_gripper = state_dim > JOINT_COUNT or params.get("action_space") == "episode_start_tcp"
         self.gripper_feedback = 0.25
         self.saved = [0.0] * 7
         self.positions = [0.01 * i for i in range(7)]
@@ -82,7 +93,7 @@ class RosGraph:
         selected_subscription = self.robot.create_subscription(
             Dex1Opening, f"/motion_control/{self.side}_gripper_command", self.selected_gripper.append, 10
         )
-        self.gripper_subscription = selected_subscription if state_dim > JOINT_COUNT else aggregate_subscription
+        self.gripper_subscription = selected_subscription if self.uses_gripper else aggregate_subscription
         if driver_messages is not None:
             self.robot.create_subscription(driver_messages.Movej, "/rm_driver/movej_cmd", self.commands.append, 10)
             self.robot.create_subscription(driver_messages.Jointpos, "/rm_driver/movej_canfd_cmd", self.commands.append, 10)
@@ -108,12 +119,13 @@ class RosGraph:
 
     @property
     def gripper(self):
-        return self.selected_gripper if self.state_dim > JOINT_COUNT else self.aggregate_gripper
+        return self.selected_gripper if self.uses_gripper else self.aggregate_gripper
 
     def create_gateway(self):
-        steps = CHUNK_SIZE if self.params.get("execution_mode") == "timestamp" else ACTION_STEPS
+        tcp = self.params.get("action_space") == "episode_start_tcp"
+        steps = 8 if tcp else CHUNK_SIZE
         node = InferNode(
-            worker_factory=lambda _, settings: FakeWorker(self.state_dim, steps),
+            worker_factory=lambda _, settings: FakeWorker(self.state_dim, steps, tcp),
             parameter_overrides=[Parameter(key, value=value) for key, value in self.params.items()],
         )
         self.executor.add_node(node)
@@ -226,7 +238,7 @@ def test_launch_requires_only_config(monkeypatch, tmp_path, control_yaml):
         with pytest.raises(ValueError, match="config"):
             launch_params(control_yaml, arg)
     params = launch_params(control_yaml)
-    assert params["config_path"].endswith("/t4_control.yaml")
+    assert params["config_path"].endswith("/act_joints.yaml")
     assert params["execution_mode"] == "timestamp"
 
 
@@ -240,7 +252,24 @@ def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording
     rclpy.init()
     setup = None
     try:
-        if request.param == "t4_control.yaml":
+        if request.param in ("tcp_preview", "tcp_control", "tcp_fifo"):
+            from lerobot_infer import tcp
+
+            class Solver:
+                def forward(self, joints):
+                    return tcp._transform(joints[:3], tcp._rotation(joints[3:6]))
+
+                def inverse(self, flange, seed):
+                    return [*flange[:3, 3].tolist(), *tcp._rotvec(flange[:3, :3]).tolist(), seed[-1]]
+
+            monkeypatch.setattr(tcp, "RM75Kinematics", Solver)
+            calibration = tmp_path / "tool.yaml"
+            calibration.write_text("T_end_tcp: [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]")
+            control = request.param != "tcp_preview"
+            params = dict(launch_params("dp_tcp.yaml"), robot_tcp_calibration=str(calibration),
+                          execution_mode="timestamp" if request.param == "tcp_control" else "fifo", control_enabled=control,
+                          record_enabled=False)
+        elif request.param == "act_joints.yaml":
             monkeypatch.chdir(tmp_path)
             params = dict(launch_params(control_yaml), control_enabled=True)
         else:
@@ -254,7 +283,7 @@ def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording
         rclpy.try_shutdown()
 
 
-@pytest.mark.parametrize("graph", ["t4_control.yaml"], indirect=True)
+@pytest.mark.parametrize("graph", ["act_joints.yaml"], indirect=True)
 @pytest.mark.parametrize("state_dim", [8])
 def test_t4_keyboard_start_and_stop(graph, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "infer_karboard"))
@@ -304,7 +333,7 @@ def test_t4_keyboard_start_and_stop(graph, monkeypatch):
         os.close(writer)
 
 
-@pytest.mark.parametrize("graph", ["t4_control.yaml"], indirect=True)
+@pytest.mark.parametrize("graph", ["act_joints.yaml"], indirect=True)
 @pytest.mark.parametrize("state_dim", [8])
 @pytest.mark.parametrize("outage", [1.0, 3.0])
 def test_t4_joint_outage_requires_fresh_start(graph, outage):
@@ -351,7 +380,7 @@ def test_t4_joint_outage_requires_fresh_start(graph, outage):
     assert graph.result(graph.call("stop_inference")).success
 
 
-@pytest.mark.parametrize("graph", ["t4_control.yaml"], indirect=True)
+@pytest.mark.parametrize("graph", ["act_joints.yaml"], indirect=True)
 @pytest.mark.parametrize("state_dim", [8])
 def test_t4_cold_start_withholds_both_targets_until_fresh_reply(graph):
     node = graph.gateway
@@ -600,7 +629,7 @@ def test_prefetch_skips_overlapping_actions(graph, monkeypatch, reply_after_tick
         return stamp, image, graph.positions
 
     def reply(first):
-        actions = [[float(i)] * JOINT_COUNT for i in range(first, first + ACTION_STEPS)]
+        actions = [[float(i)] * JOINT_COUNT for i in range(first, first + worker.steps)]
         worker.outbox.put(dict(worker.requests[-1], kind="actions", actions=actions))
 
     monkeypatch.setattr(gateway, "_observation", observation)
@@ -800,7 +829,7 @@ def test_camera_history_at_replan_and_after_gap(graph, steps, monkeypatch):
                                         replan_steps=24, max_execution_steps=50))
     node.params["gripper_action_source"] = "future_state"
     node.worker.steps = 50
-    node.worker.outbox.put(dict(kind="ready", steps=50, state_dim=8, n_obs_steps=steps))
+    node.worker.outbox.put(dict(node.worker.ready, steps=50, n_obs_steps=steps))
     node._poll_worker(time.monotonic())
     node.joints.clear()
     node.selected_gripper_states.clear()
@@ -880,3 +909,134 @@ def test_manual_gripper_requires_known_model_dimension(graph):
     for opening in (True, False):
         assert not graph.result(graph.call("set_gripper_open", opening)).success
     assert not (graph.selected_gripper or graph.aggregate_gripper)
+
+
+@pytest.mark.parametrize("graph", ["tcp_preview", "tcp_control", "tcp_fifo"], indirect=True)
+def test_tcp_observation_prediction_and_restart(graph):
+    node = graph.gateway
+    assert node.uses_gripper and node.n_obs_steps == 2 and node.output_steps == 8
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    request = node.worker.requests[-1]
+    assert request["positions"] == [0.] * 6 + [0.25]
+    assert request["measured_positions"] == [*graph.positions, 0.25]
+    assert request["history"][0]["positions"] == request["positions"]
+    assert request["history"][0]["stamp_ns"] == request["stamp_ns"]
+    assert 0 <= request["seed"] < 2**32
+    node.worker.reply([0.] * 6 + [0.625])
+    graph.wait(lambda: graph.tcp_predictions and graph.predictions and graph.gripper_predictions)
+    assert graph.tcp_predictions[0].header.frame_id == "base_link"
+    assert graph.tcp_predictions[0].pose.position.y == pytest.approx(graph.positions[1])
+    assert list(graph.predictions[0].position) == pytest.approx(graph.positions)
+    assert graph.gripper_predictions[0].data == 0.625
+    if graph.control:
+        graph.wait(lambda: graph.commands and graph.selected_gripper)
+        assert list(graph.commands[0].joint) == pytest.approx(graph.positions)
+        assert graph.selected_gripper[0].opening == 0.625
+    else:
+        assert not (graph.commands or graph.selected_gripper or hasattr(node, "arm"))
+    assert graph.result(graph.call("stop_inference")).success
+    assert node.action_space.start is None and not node.history
+    if node.pending:
+        node.worker.reply([0.] * 7)
+        graph.wait(lambda: node.pending is None)
+    graph.positions[0] = 0.1
+    graph.wait(lambda: node._observation(time.monotonic())[2][0] == 0.1)
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    second = node.worker.requests[-1]
+    assert second["positions"] == request["positions"]
+    assert second["start_tcp"][0] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("graph", ["tcp_fifo"], indirect=True)
+def test_tcp_recording_uses_published_limited_joints(graph, monkeypatch):
+    from threading import Event
+
+    node = graph.gateway
+    events = []
+    recorder = SimpleNamespace(finished=Event(), error=None, close=lambda: None,
+                               put=lambda kind, jpeg=b"", **meta: events.append(dict(kind=kind, **meta)))
+    monkeypatch.setattr(node, "recorder", recorder)
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    node.worker.reply([0.12] + [0.] * 5 + [0.625])
+    graph.wait(lambda: graph.commands and any(e["kind"] == "frame" for e in events))
+    tick = next(e for e in events if e["kind"] == "tick")
+    frame = next(e for e in events if e["kind"] == "frame")
+    assert tick["scale"] > 1 and tick["target_tcp"][0] > 0.1
+    assert frame["command"][:7] in [list(msg.joint) for msg in graph.commands]
+    assert frame["target_tcp"][:3] == pytest.approx(frame["command"][:3])
+    assert frame["actual_tcp"][:3] == pytest.approx(graph.positions[:3])
+    assert frame["target_tcp"] != pytest.approx(tick["target_tcp"])
+    assert frame["command"][-1] == 0.625
+
+
+@pytest.mark.parametrize("graph", ["tcp_fifo"], indirect=True)
+def test_tcp_fifo_waits_for_refill_without_repeating_commands(graph):
+    node = graph.gateway
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    node.pending = replace(node.pending, observation_time=time.monotonic() - 0.215)
+    node.worker.reply([0.] * 6 + [0.625])
+    graph.wait(lambda: len(graph.commands) == 8 and len(graph.selected_gripper) == 8)
+    assert node.pending.overlap_steps == 4 and not node.schedule.fifo
+    until = time.monotonic() + 0.1
+    graph.wait(lambda: time.monotonic() >= until)
+    assert node.running and len(graph.commands) == len(graph.selected_gripper) == 8
+    node.worker.reply([0.] * 6 + [0.5])
+    graph.wait(lambda: len(graph.commands) == 12 and len(graph.selected_gripper) == 12)
+    assert graph.selected_gripper[-1].opening == 0.5
+    graph.joint_feedback = False
+    graph.wait(lambda: not node.running)
+    assert node.recovery and not node.schedule.fifo
+
+
+@pytest.mark.parametrize("graph", ["tcp_control"], indirect=True)
+@pytest.mark.parametrize("failure", ["ik", "expired", "expired_during_ik", "shape", "feedback"])
+def test_tcp_rejects_invalid_targets_before_publication(graph, failure, monkeypatch):
+    node = graph.gateway
+    assert graph.result(graph.call("start_inference")).success
+    graph.wait(lambda: node.pending is not None)
+    for publisher in (node.arm, node.gripper):
+        monkeypatch.setattr(publisher, "publish", lambda _: pytest.fail("Unexpected control command"))
+    if failure == "expired":
+        node.pending = replace(node.pending, observation_time=time.monotonic() - 1.54)
+    if failure == "expired_during_ik":
+        solver = node.action_space.solver
+        inverse = solver.inverse
+
+        def expire_during_ik(flange, seed):
+            # 采样时轨迹有效，求解返回时已过期。只调整轨迹时间，不影响反馈时钟。
+            trajectory = node.schedule.trajectory
+            node.schedule.trajectory = replace(trajectory, observation_time=trajectory.observation_time - 1)
+            return inverse(flange, seed)
+
+        monkeypatch.setattr(solver, "inverse", expire_during_ik)
+    if failure == "feedback":
+        graph.gripper_feedback = None
+        # 停止发送后，DDS 仍可能投递在途反馈。等相机与夹爪失去同步，再交付迟到的预测。
+        graph.wait(lambda: not node.running)
+        assert node.pending is not None and not node.worker_error
+    step = [0.2 if failure == "ik" else 0.] + [0.] * 5 + [0.6]
+    node.worker.reply(step[:-1] if failure == "shape" else step)
+    graph.wait(lambda: not node.running and node.pending is None)
+    if failure == "expired_during_ik":
+        assert node.completed_requests == 1
+    assert not (graph.commands or graph.selected_gripper or graph.aggregate_gripper)
+    assert node.action_space.start is None and not node.history and not node.schedule.trajectory
+
+
+@pytest.mark.parametrize("graph", ["tcp_preview"], indirect=True)
+@pytest.mark.parametrize("invalid", [
+    {"uses_gripper": False}, {"steps": 16}, {"action_space": "joint"},
+    {"policy_type": "act"}, {"action_dim": 8}, {"image_keys": []},
+    {"n_obs_steps": 1}, {"n_obs_steps": 3},
+])
+def test_tcp_worker_mismatch_keeps_node_disarmed(graph, invalid):
+    node = graph.gateway
+    node.worker.outbox.put(dict(node.worker.ready, **invalid))
+    node._poll_worker(time.monotonic())
+    assert node.worker_error
+    assert not node.ready and not graph.result(graph.call("start_inference")).success
+    assert not node.worker.requests

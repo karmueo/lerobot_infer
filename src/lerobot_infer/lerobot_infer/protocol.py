@@ -1,6 +1,7 @@
 """Length-prefixed JSON metadata and JPEG over private subprocess pipes."""
 
 import json
+import math
 import struct
 
 _LENGTHS = struct.Struct("!II")
@@ -58,6 +59,18 @@ def send(stream, metadata, jpeg=b""):
         data = fields.pop("jpeg")
         _send_frame(stream, fields, data)
     stream.flush()
+
+
+def valid_actions(actions, steps, dim):
+    """Check the complete JSON action chunk before handing it to the scheduler."""
+    if not isinstance(actions, list) or len(actions) != steps:
+        return False
+    for action in actions:
+        if not isinstance(action, list) or len(action) != dim:
+            return False
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in action):
+            return False
+    return True
 
 
 def window_inputs(request, jpeg, steps):

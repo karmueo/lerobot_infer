@@ -2,7 +2,7 @@
 
 import math
 
-from .config import JOINT_SPEEDS, PERIOD, POSITION_LIMITS
+from .config import JOINT_COUNT, JOINT_SPEEDS, PERIOD, POSITION_LIMITS, STATE_DIMS
 
 
 def within_limits(joints):
@@ -25,3 +25,21 @@ def limit_command(previous, target, elapsed, speed_scale, mode):
     if mode == "per_joint":
         return [p + max(-v, min(v, d)) for p, d, v in zip(previous, delta, limits)], scale
     raise ValueError("Unknown velocity limit mode")
+
+
+class JointActionSpace:
+    """Absolute RM75 joint targets with optional gripper opening."""
+
+    def reset(self):
+        """Joint observations are independent of the episode start."""
+
+    def matches(self, capabilities):
+        dim = capabilities.get("state_dim")
+        return (dim in STATE_DIMS and capabilities.get("action_dim") == dim
+                and capabilities.get("uses_gripper") is (dim == JOINT_COUNT + 1))
+
+    def observation(self, measured):
+        return {"positions": measured}
+
+    def resolve(self, action, seed):
+        return action[:JOINT_COUNT], None

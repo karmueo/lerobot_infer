@@ -8,7 +8,25 @@ import subprocess
 from tempfile import mkdtemp
 from threading import Event, Thread
 
+from .config import SYNC_SLOP_NS
 from .protocol import send
+from .tcp import pose_xyzw
+
+
+def aligned_frame(stamp, joints, opening, commands, openings, tcp=None):
+    """匹配图像采集前已发布的指令。反馈缺失或正解失败时让录制分段。"""
+    command = next((q for t, q in reversed(commands) if 0 <= stamp - t <= SYNC_SLOP_NS), None)
+    goal = next((value for t, value in reversed(openings) if t <= stamp), None)
+    if joints is None or opening is None or command is None or goal is None:
+        return None
+    frame = dict(stamp_ns=stamp, state=[*joints, opening.opening], command=[*command, goal])
+    if tcp is not None:
+        try:
+            # 与写入的关节指令使用同一组限速后数值，原始预测只保留在 tick 中。
+            frame.update(actual_tcp=pose_xyzw(tcp.actual(joints)), target_tcp=pose_xyzw(tcp.actual(command)))
+        except (ValueError, RuntimeError):
+            return None
+    return frame
 
 
 def recorded_window(request, steps):

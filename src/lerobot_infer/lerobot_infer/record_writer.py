@@ -86,7 +86,8 @@ def record(root, stream):
                         continue
                     if episode is None:
                         episode = dataset.episode()
-                    episode.add(stamp, meta["state"], meta["command"], jpeg)
+                    episode.add(stamp, meta["state"], meta["command"], jpeg,
+                                actual_tcp=meta.get("actual_tcp"), target_tcp=meta.get("target_tcp"))
                     last_stamp = stamp
                     count += 1
                 elif kind == "gap":

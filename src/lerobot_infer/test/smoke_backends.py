@@ -9,6 +9,7 @@ from time import perf_counter
 import cv2
 import numpy as np
 
+from lerobot_infer.config import ACTION_STEPS, expected_output_steps, load_config
 from lerobot_infer.model import ModelSettings
 from lerobot_infer.worker import Worker
 
@@ -44,28 +45,31 @@ def observations(dataset_path, count, steps, state_dim):
         yield [*window, encode(current)]
 
 
-def run(settings, args):
-    worker = Worker(sys.executable, settings)
+def run(settings, args, *, python=sys.executable, expected_steps=None):
+    worker = Worker(python, settings)
     try:
         ready = worker.outbox.get(timeout=180)
         if ready["kind"] != "ready":
             raise RuntimeError(ready["message"])
+        if expected_steps is not None and ready["steps"] != expected_steps:
+            raise ValueError(f"Unexpected output length: {ready}")
         outputs, timings_ms = [], []
         frames = observations(args.dataset, args.frames, ready["n_obs_steps"], ready["state_dim"])
         for index, window in enumerate(frames):
             start = perf_counter()
             worker.submit(dict(positions=window[-1]["positions"], history=window[:-1],
-                               generation=1, request_id=index), window[-1]["jpeg"])
+                               generation=1, request_id=index, seed=index), window[-1]["jpeg"])
             response = worker.outbox.get(timeout=180)
             if response["kind"] != "actions":
                 raise RuntimeError(response["message"])
             timings_ms.append((perf_counter() - start) * 1000)
             assert (response["generation"], response["request_id"]) == (1, index)
             targets = np.asarray(response["actions"])
-            assert targets.shape == (ready["steps"], ready["state_dim"]) and np.isfinite(targets).all()
+            assert targets.shape == (ready["steps"], ready["action_dim"]) and np.isfinite(targets).all()
             outputs.append(targets)
         label = "torch" if settings.backend == "torch" else f"tensorrt_{settings.trt_precision}"
         print(f"{label}: {len(outputs)} × {targets.shape}, end-to-end ms {np.round(timings_ms, 1).tolist()}", flush=True)
+        print(f"p50/p95/max ms: {np.percentile(timings_ms, [50, 95, 100]).round(1).tolist()}")
         return np.asarray(outputs), ready["n_obs_steps"]
     finally:
         worker.close()
@@ -73,21 +77,31 @@ def run(settings, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device")
     parser.add_argument("--dataset")
     parser.add_argument("--frames", type=int, default=1)
-    parser.add_argument("--checkpoint-path", required=True)
+    model = parser.add_mutually_exclusive_group(required=True)
+    model.add_argument("--checkpoint-path")
+    model.add_argument("--config", type=Path)
     parser.add_argument("--export-path", default="")
     args = parser.parse_args()
     if args.frames < 1:
         parser.error("--frames must be positive")
+    if args.config:
+        if args.device or args.export_path:
+            parser.error("Set device and export_path in the YAML when using --config")
+        params = load_config(args.config, prediction_only=True)
+        run(ModelSettings.from_params(params), args, python=params["worker_python"],
+            expected_steps=expected_output_steps(params))
+        return
+    args.device = args.device or "cuda:0"
     expected, steps = run(ModelSettings("torch", args.checkpoint_path, args.export_path, "fp32", args.device), args)
     if not args.export_path or args.device == "cpu" or expected.shape[-1] != 7 or steps != 1:
         return
     for precision in ("fp32", "fp16"):
         result, _ = run(ModelSettings("tensorrt", args.checkpoint_path, args.export_path, precision, args.device), args)
-        difference = float(np.rad2deg(np.abs(expected[:, :10] - result)).max())
-        print(f"tensorrt_{precision}: maximum error over first 10 steps = {difference:.6f}°")
+        difference = float(np.rad2deg(np.abs(expected[:, :ACTION_STEPS] - result)).max())
+        print(f"tensorrt_{precision}: maximum error over first {ACTION_STEPS} steps = {difference:.6f}°")
         if precision == "fp32" and difference > 0.1:
             raise AssertionError("FP32 maximum joint error exceeds 0.1°")
 

@@ -39,7 +39,10 @@ def replay(node, session):
                 if delta > SYNC_SLOP_NS:
                     raise ValueError("Sparse ROS replay lacks continuous history. Use compare_recording "
                                      "or benchmark_act.py --session for individual recorded windows.")
-            frames.append((stamp, frame["positions"], (folder / frame["jpeg"]).read_bytes()))
+            measured = frame.get("measured_positions", frame["positions"])
+            if node.uses_gripper and len(measured) != 8:
+                raise ValueError("Replay requires measured joints and gripper opening")
+            frames.append((stamp, measured, (folder / frame["jpeg"]).read_bytes()))
     offsets = [(stamp - frames[0][0]) * 1e-9 for stamp, _, _ in frames]
     if offsets != sorted(offsets):
         raise ValueError("Expected a single recording with increasing timestamps")
@@ -119,7 +122,7 @@ def main():
         result = node._start_inference(Trigger.Request(), Trigger.Response())
         if not result.success:
             raise RuntimeError(result.message)
-        deadline = time.monotonic() + args.requests + 10
+        deadline = time.monotonic() + args.requests * max(1.0, node.inference_timeout) + 10
         while node.completed_requests < args.requests:
             if not node.running or time.monotonic() > deadline or node.recorder.error:
                 raise RuntimeError(node.recorder.error or "Inference ended before target count")
