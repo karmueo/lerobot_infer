@@ -40,14 +40,37 @@
 
 退出其他推理、控制和遥操程序。核对 [ACT 配置](config/act_joints.yaml)，容器工作目录为 `/ws`。
 
+<a id="infer-config"></a>
+
+**推理配置迁移**
+
+每个策略使用一个 YAML 文件。复制对应模板，将旧字段的值填入下表所列的分组。点号表示 YAML 嵌套层次，文件中用缩进表达。旧版扁平推理配置及混用格式会被拒绝。ROS 参数名、控制配置和 TCP 标定文件格式保持不变。
+
+| 分组 | 旧字段 → 新组内字段（未标箭头的字段同名） |
+| --- | --- |
+| `policy` | `policy_type` → `type`、`action_space` |
+| `policy.diffusion` | `dp_optimize` → `optimize`、`dp_num_inference_steps` → `num_inference_steps` |
+| `model` | `backend` |
+| `model.torch` | `checkpoint_path`、`torch_precision` → `precision` |
+| `model.tensorrt` | `export_path`、`trt_precision` → `precision` |
+| `runtime` | `worker_python`、`device`、`model_warmup_steps` → `warmup_steps`、`cuda_keepalive` |
+| `observation` | `image_topic`、`robot_tcp_calibration`、`gripper_motor_id` |
+| `action` | `arm_action_source` → `arm_source`、`gripper_action_source` → `gripper_source`、`action_offset_steps` → `offset_steps` |
+| `execution` | `execution_mode` → `mode`、`prediction_steps`、`trajectory_fps`、`control_frequency`、`replan_steps`、`max_execution_steps` |
+| `timeout` | `inference_timeout_s` → `inference_s`、`model_startup_timeout_s` → `model_startup_s` |
+| `diagnostics.recording` | `record_enabled` → `enabled`、`record_dir` → `directory` |
+| `diagnostics.profiling` | `profiling_enabled` → `enabled` |
+
+ACT 可省略 `policy.diffusion` 和 `observation.robot_tcp_calibration`。DP 必须填写 TCP 标定路径，省略优化开关和去噪步数时分别使用 `false` 和 `50`。其余字段均须保留，包括未启用后端的路径和精度。
+
 <a id="table-2"></a>
 
 表 2 ACT 预测配置
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
-| `checkpoint_path` | 加载 PyTorch 权重 | 输入目录 | 必填，指向 `outputs/train` 下含 `config.json` 和 `model.safetensors` 的 `pretrained_model` 目录 |
-| `record_enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，[定长验证](test/predict_only.py)要求 `true` |
+| `model.torch.checkpoint_path` | 加载 PyTorch 权重 | 输入目录 | 必填，指向 `outputs/train` 下含 `config.json` 和 `model.safetensors` 的 `pretrained_model` 目录 |
+| `diagnostics.recording.enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，[定长验证](test/predict_only.py)要求 `true` |
 
 ```bash
 # 用实机观测完成 100 次 ACT 预测，不启动控制节点

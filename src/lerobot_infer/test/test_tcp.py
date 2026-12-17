@@ -37,23 +37,19 @@ def test_shipped_dp_profile_is_prediction_only():
 def preview_yaml(tmp_path):
     # 现场配置可能已开启实机和 timestamp，测试固定使用隔离的仅预测配置。
     params = yaml.safe_load(CONFIG.read_text())
-    params.update(execution_mode="fifo", dp_optimize=True)
-    params.pop("dp_num_inference_steps", None)
+    params["execution"]["mode"] = "fifo"
+    params["policy"]["diffusion"]["optimize"] = True
+    params["policy"]["diffusion"].pop("num_inference_steps", None)
     path = tmp_path / "preview.yaml"
     path.write_text(yaml.safe_dump(params))
     return path
 
 
-def test_profiles_and_legacy_config(control_yaml, preview_yaml):
+def test_diffusion_defaults(preview_yaml):
+    """验证省略去噪步数时的默认值和不支持的策略。"""
     params = load_config(preview_yaml)
     assert params["policy_type"] == "diffusion" and params["prediction_steps"] == 8
     assert params["dp_optimize"] and params["dp_num_inference_steps"] == 50
-    act = yaml.safe_load(control_yaml.read_text())
-    for key in ("policy_type", "action_space", "robot_tcp_calibration"):
-        act.pop(key, None)
-    control_yaml.write_text(yaml.safe_dump(act))
-    old = load_config(control_yaml)
-    assert old["policy_type"] == "act" and old["action_space"] == "joint"
     with pytest.raises(ValueError, match="Unsupported"):
         create_model(ModelSettings("torch", "", "", "", "cpu", policy_type="smolvla"))
 

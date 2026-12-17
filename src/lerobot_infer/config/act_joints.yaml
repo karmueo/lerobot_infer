@@ -1,59 +1,83 @@
 # x86_64 / Humble Docker 上的 RM75B 关节空间 ACT 预测配置，从工作区根目录启动。
-# 使用 ACT（Action Chunking with Transformers）策略预测动作序列，另支持 diffusion。
-policy_type: act
-# 状态与动作使用关节空间语义（机械臂 7 轴关节角，ACT 模型使用 joint）。
-action_space: joint
-# 使用 PyTorch 后端加载模型并执行推理（另支持 tensorrt，但 timestamp 模式仅支持 torch）。
-backend: torch
-# 模型子进程使用的 Python 解释器路径，须可执行且环境内已安装推理依赖。
-worker_python: /opt/infer/bin/python
-# 推理计算设备，此处使用第 0 张 CUDA 显卡（支持 cuda / cuda:编号，FP32 可用 cpu）。
-device: cuda:0
-# PyTorch 模型权重目录（torch 后端必填），支持直接指向 pretrained_model，并从中读取 config.json 的 n_obs_steps。
-checkpoint_path: outputs/train/act_rm75b_pick_joints_20261215_163727_672493676/checkpoints/last/pretrained_model
-# 模型只使用腕相机的 1920 × 1080 JPEG，固定相机单独检查。
-image_topic: /usb_camera/wrist/image_raw/compressed
-# PyTorch 推理精度，当前使用 32 位浮点 fp32（CUDA 下也可选 fp16）。
-torch_precision: fp32
-# TensorRT 完整导出包路径（仅 tensorrt 后端必填），当前使用 PyTorch 留空即可。
-export_path: ""
-# TensorRT 引擎精度（fp32 或 fp16），当前 PyTorch 后端不使用此项。
-trt_precision: fp32
-# 模型加载后先运行 5 次预热推理（非负整数），减少正式推理首帧延迟。
-model_warmup_steps: 5
-# 在推理间隙保持 CUDA 设备活跃（空闲时每 250 ms 执行轻量操作），降低唤醒延迟但略增待机功耗。
-cuda_keepalive: true
 
-# 机械臂动作标签来源；ACT 关节空间策略固定使用目标指令 command。
-arm_action_source: command
-# 夹爪动作标签来源，取未来时刻实测开度 future_state（ACT 另支持 command）。
-gripper_action_source: future_state
-# 首个动作标签相对观测时刻的偏移步数，当前仅支持 1（对应观测后的下一采样步）。
-action_offset_steps: 1
-# 指定模型使用的夹爪电机 ID：1 表示左侧夹爪，0 表示右侧夹爪。
-gripper_motor_id: 1
+# 策略与动作空间
+policy:
+  # ACT 使用 act，扩散策略使用 diffusion。
+  type: act
+  # ACT 使用 joint（关节角），DP 使用 episode_start_tcp（相对回合首帧的 TCP 位姿）。
+  action_space: joint
 
-# 轨迹调度模式；timestamp 从观测时间起按时间戳插值执行（实机推荐，仅支持 torch），另可选 fifo。
-execution_mode: timestamp
-# 每次推理输出 50 步动作序列，PyTorch ACT 模型固定要求为 50 步。
-prediction_steps: 50
-# 预测轨迹采样帧率（Hz），当前固定为 30，即相邻动作间隔约 33.3 ms。
-trajectory_fps: 30
-# 预测发布循环运行频率（Hz），当前固定为每秒执行 30 次。
-control_frequency: 30
-# 时间戳模式下的最短重规划间隔步数（正整数且须小于 max_execution_steps），每推进 16 步请求新预测。
-replan_steps: 16
-# 单段预测轨迹最多允许执行的步数，须满足 replan_steps < max_execution_steps <= prediction_steps（ACT 上限 50）。
-max_execution_steps: 50
+# 推理后端与模型文件
+model:
+  # 可选 torch 或 tensorrt。DP 和 timestamp 调度仅支持 torch。
+  backend: torch
+  torch:
+    # PyTorch 权重目录，torch 后端必填，从 config.json 读取 n_obs_steps。
+    checkpoint_path: outputs/train/act_rm75b_pick_joints_20261215_163727_672493676/checkpoints/last/pretrained_model
+    # 可选 fp32 或 fp16，fp16 仅支持 CUDA 上的 PyTorch。
+    precision: fp32
+  tensorrt:
+    # TensorRT 完整导出包路径，仅 tensorrt 后端必填。
+    export_path: ""
+    # TensorRT 引擎精度，可选 fp32 或 fp16。
+    precision: fp32
 
-# 单次推理超时时间（秒，须为正数）；增大此值不会延长当前轨迹的有效期。
-inference_timeout_s: 3.0
-# 启动模型子进程后等待模型就绪的超时时间（秒，须为正数）。
-model_startup_timeout_s: 120.0
+# 运行环境
+runtime:
+  # 模型子进程的 Python 解释器，需安装推理依赖。
+  worker_python: /opt/infer/bin/python
+  # 可选 cuda、cuda:N 或 cpu，CPU 仅支持 PyTorch FP32。
+  device: cuda:0
+  # 预热推理次数，非负整数，0 表示跳过。
+  warmup_steps: 5
+  # 在推理间隙保持 CUDA 设备活跃，降低唤醒延迟。
+  cuda_keepalive: true
 
-# 是否启用回合数据录制（true/false），开启后保存观测与动作数据供离线回放分析。
-record_enabled: false
-# 录制文件的保存父目录，使用相对路径时以启动时的工作目录为基准。
-record_dir: outputs/records
-# 是否启用各阶段耗时统计（true/false），用于分析推理与控制延迟。
-profiling_enabled: true
+# 观测与硬件
+observation:
+  # 腕相机的 1920 × 1080 JPEG 压缩图像话题。
+  image_topic: /usb_camera/wrist/image_raw/compressed
+  # 夹爪电机 ID，1 为左侧，0 为右侧。
+  gripper_motor_id: 1
+
+# 动作标签
+action:
+  # ACT 使用目标指令 command，DP 使用未来实测位姿 future_state。
+  arm_source: command
+  # DP 仅支持 future_state（未来实测开度）。ACT 也可选 command，八维 timestamp 模型禁用 unspecified。
+  gripper_source: future_state
+  # 仅支持 1，首个动作对应观测后的下一采样步。
+  offset_steps: 1
+
+# 轨迹执行与调度
+execution:
+  # timestamp 按观测时间戳插值调度，fifo 按顺序执行，可能出现滞后。
+  mode: timestamp
+  # 预测步数，ACT 固定为 50，DP 固定为 8。
+  prediction_steps: 50
+  # 轨迹采样率，固定为 30 Hz。
+  trajectory_fps: 30
+  # 预测发布循环频率，固定为 30 Hz。
+  control_frequency: 30
+  # 重规划间隔，须满足 1 ≤ replan_steps < max_execution_steps。
+  replan_steps: 16
+  # 单段轨迹最多执行步数，不得超过 prediction_steps。
+  max_execution_steps: 50
+
+# 超时设置（秒）
+timeout:
+  # 单次推理等待上限，须为有限正数，不改变轨迹有效期。
+  inference_s: 3.0
+  # 等待模型子进程就绪的时限，须为有限正数。
+  model_startup_s: 120.0
+
+# 录制与性能统计
+diagnostics:
+  recording:
+    # 是否录制回合观测与动作数据。
+    enabled: false
+    # 录制父目录，相对路径以启动工作目录为基准。
+    directory: outputs/records
+  profiling:
+    # 是否统计推理各阶段耗时。
+    enabled: true

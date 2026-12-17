@@ -92,7 +92,7 @@ def main():
     path = args.config.expanduser().resolve()
     params = load_config(path)
     if not params["record_enabled"]:
-        parser.error("predict_only requires record_enabled: true")
+        parser.error("predict_only requires diagnostics.recording.enabled to be true")
     params["config_path"] = str(path)
     remaps = []
     if args.replay:

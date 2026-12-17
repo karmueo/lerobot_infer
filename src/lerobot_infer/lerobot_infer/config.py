@@ -41,6 +41,40 @@ PARAMETERS = {
     "model_startup_timeout_s": 120.0,
 }
 
+# 推理 YAML 路径与 ROS 参数名的对应关系。
+CONFIG_PATHS = {
+    "policy_type": "policy.type",
+    "action_space": "policy.action_space",
+    "dp_optimize": "policy.diffusion.optimize",
+    "dp_num_inference_steps": "policy.diffusion.num_inference_steps",
+    "backend": "model.backend",
+    "checkpoint_path": "model.torch.checkpoint_path",
+    "torch_precision": "model.torch.precision",
+    "export_path": "model.tensorrt.export_path",
+    "trt_precision": "model.tensorrt.precision",
+    "worker_python": "runtime.worker_python",
+    "device": "runtime.device",
+    "model_warmup_steps": "runtime.warmup_steps",
+    "cuda_keepalive": "runtime.cuda_keepalive",
+    "image_topic": "observation.image_topic",
+    "robot_tcp_calibration": "observation.robot_tcp_calibration",
+    "gripper_motor_id": "observation.gripper_motor_id",
+    "arm_action_source": "action.arm_source",
+    "gripper_action_source": "action.gripper_source",
+    "action_offset_steps": "action.offset_steps",
+    "execution_mode": "execution.mode",
+    "prediction_steps": "execution.prediction_steps",
+    "trajectory_fps": "execution.trajectory_fps",
+    "control_frequency": "execution.control_frequency",
+    "replan_steps": "execution.replan_steps",
+    "max_execution_steps": "execution.max_execution_steps",
+    "inference_timeout_s": "timeout.inference_s",
+    "model_startup_timeout_s": "timeout.model_startup_s",
+    "record_enabled": "diagnostics.recording.enabled",
+    "record_dir": "diagnostics.recording.directory",
+    "profiling_enabled": "diagnostics.profiling.enabled",
+}
+
 JOINT_NAMES = tuple(f"joint{axis}" for axis in range(1, 8))
 JOINT_COUNT = len(JOINT_NAMES)
 STATE_DIMS = (JOINT_COUNT, JOINT_COUNT + 1)
@@ -71,42 +105,70 @@ def checkpoint_dir(path: Path) -> Path:
 
 
 def load_config(path):
-    return load_yaml(path, PARAMETERS, MODEL_DEFAULTS, validate_execution)
+    """读取分层推理配置，返回 ROS 参数字典，配置无效时抛出 ValueError。"""
+    defaults = {name: MODEL_DEFAULTS[name] for name in (
+        "dp_optimize", "dp_num_inference_steps", "robot_tcp_calibration",
+    )}
+    return load_yaml(path, PARAMETERS, defaults, validate_execution, paths=CONFIG_PATHS)
 
 
-def load_yaml(path, parameters, defaults, validate):
-    """Read one complete flat mapping, rejecting duplicate and unknown keys."""
+def _read_mapping(loader, node, schema, parameters, params, prefix=""):
+    """按字段树递归读取 YAML 节点，将校验后的值写入 params，错误时报告完整路径。"""
     import yaml
+
+    if not isinstance(node, yaml.MappingNode) or node.tag != "tag:yaml.org,2002:map":
+        raise ValueError(f"{prefix or 'YAML root'} must be a mapping")
+    seen = set()
+    for key, value in node.value:
+        name = loader.construct_object(key)
+        field = f"{prefix}.{name}" if prefix else str(name)
+        if not isinstance(name, str) or name not in schema:
+            raise ValueError(f"Unknown parameter {field}")
+        if name in seen:
+            raise ValueError(f"Duplicate parameter {field}")
+        seen.add(name)
+        target = schema[name]
+        if isinstance(target, dict):
+            _read_mapping(loader, value, target, parameters, params, field)
+            continue
+
+        expected = type(parameters[target])
+        item = loader.construct_object(value)
+        if expected is float and type(item) is int:
+            item = float(item)
+        if type(item) is not expected:
+            raise ValueError(f"{field} must be {expected.__name__}")
+        if expected is bool and value.value.lower() not in ("true", "false"):
+            raise ValueError(f"{field} must be true or false")
+        params[target] = item
+
+
+def load_yaml(path, parameters, defaults, validate, *, paths=None):
+    """按可选字段路径读取配置，补齐默认值并校验，返回扁平字典或抛出 ValueError。"""
+    import yaml
+
+    # 未指定路径时，控制配置和历史离线分析仍按顶层参数名读取。
+    if paths is None:
+        paths = {name: name for name in parameters}
+    schema = {}
+    for name, field in paths.items():
+        *groups, leaf = field.split(".")
+        branch = schema
+        for group in groups:
+            branch = branch.setdefault(group, {})
+        branch[leaf] = name
 
     path = Path(path).expanduser().resolve()
     try:
         loader = yaml.SafeLoader(path.read_text(encoding="utf-8"))
         try:
-            root = loader.get_single_node()
-            if not isinstance(root, yaml.MappingNode) or root.tag != "tag:yaml.org,2002:map":
-                raise ValueError("Expected a single YAML mapping")
-            params = {}
-            for key, value in root.value:
-                name = loader.construct_object(key)
-                if not isinstance(name, str) or name not in parameters:
-                    raise ValueError(f"Unknown parameter {name!r}")
-                if name in params:
-                    raise ValueError(f"Duplicate parameter {name}")
-                item = loader.construct_object(value)
-                expected = type(parameters[name])
-                if expected is float and type(item) is int:
-                    item = float(item)
-                if type(item) is not expected:
-                    raise ValueError(f"{name} must be {expected.__name__}")
-                if expected is bool and value.value.lower() not in ("true", "false"):
-                    raise ValueError(f"{name} must be true or false")
-                params[name] = item
+            params = dict(defaults)
+            _read_mapping(loader, loader.get_single_node(), schema, parameters, params)
         finally:
             loader.dispose()
-        params = {**defaults, **params}
-        missing = parameters.keys() - params.keys()
+        missing = sorted(paths[name] for name in parameters.keys() - params.keys())
         if missing:
-            raise ValueError(f"Missing parameters: {', '.join(sorted(missing))}")
+            raise ValueError(f"Missing parameters: {', '.join(missing)}")
         validate(params)
         return params
     except (OSError, yaml.YAMLError, ValueError, OverflowError) as exc:
@@ -114,62 +176,66 @@ def load_yaml(path, parameters, defaults, validate):
 
 
 def validate_dp_options(optimize, steps, device, *, train_steps=100):
+    """根据训练步数和设备检查扩散策略选项，不满足约束时抛出 ValueError。"""
     if type(steps) is not int or not 1 <= steps <= train_steps:
-        raise ValueError(f"dp_num_inference_steps must be an integer in [1, {train_steps}]")
+        raise ValueError(f"policy.diffusion.num_inference_steps (dp_num_inference_steps) must be an integer in [1, {train_steps}]")
     if optimize and not device.startswith("cuda"):
-        raise ValueError("dp_optimize requires CUDA")
+        raise ValueError("policy.diffusion.optimize requires CUDA on runtime.device")
 
 
 def validate_execution(params):
+    """检查扁平参数中的策略、调度和设备约束，无效时抛出 ValueError。"""
     if params["execution_mode"] not in ("fifo", "timestamp"):
-        raise ValueError("Select execution_mode fifo/timestamp")
+        raise ValueError("execution.mode must be fifo or timestamp")
     policy = params["policy_type"]
     space = params["action_space"]
     if policy == "act" and space == "joint":
         if (params["arm_action_source"] != "command"
                 or params["gripper_action_source"] not in ("unspecified", "command", "future_state")):
-            raise ValueError("Expected joint commands and a known gripper label type")
+            raise ValueError("ACT requires action.arm_source=command and a valid action.gripper_source")
         if params["prediction_steps"] != CHUNK_SIZE:
-            raise ValueError("Expected 50 ACT predictions")
+            raise ValueError("execution.prediction_steps must be 50 for ACT")
     elif policy == "diffusion" and space == "episode_start_tcp":
         validate_dp_options(params["dp_optimize"], params["dp_num_inference_steps"], params["device"])
         if params["backend"] != "torch":
-            raise ValueError("TCP diffusion requires PyTorch")
+            raise ValueError("TCP diffusion requires model.backend=torch")
         if params["prediction_steps"] != DP_ACTION_STEPS:
-            raise ValueError(f"Expected {DP_ACTION_STEPS} executable TCP predictions")
+            raise ValueError(f"execution.prediction_steps must be {DP_ACTION_STEPS} for TCP")
         if not params["robot_tcp_calibration"].strip():
-            raise ValueError("TCP requires robot_tcp_calibration")
+            raise ValueError("TCP requires observation.robot_tcp_calibration")
         if any(params[k] != "future_state" for k in ("arm_action_source", "gripper_action_source")):
-            raise ValueError("TCP and gripper labels must both use future_state")
+            raise ValueError("action.arm_source and action.gripper_source must both be future_state for TCP")
     else:
-        raise ValueError(f"Unsupported policy_type/action_space: {policy}/{space}")
+        raise ValueError(f"Unsupported policy.type/policy.action_space: {policy}/{space}")
     if params["action_offset_steps"] != 1:
-        raise ValueError("Only next-frame targets are supported")
+        raise ValueError("action.offset_steps must be 1")
     if params["trajectory_fps"] != 30 or params["control_frequency"] != 30:
-        raise ValueError("Only 30 Hz observations and control are supported")
+        raise ValueError("execution.trajectory_fps and execution.control_frequency must be 30")
     if not 1 <= params["replan_steps"] < params["max_execution_steps"] <= params["prediction_steps"]:
-        raise ValueError("Expected 1 <= replan_steps < max_execution_steps <= prediction_steps")
+        raise ValueError(
+            "Expected 1 <= execution.replan_steps < execution.max_execution_steps <= execution.prediction_steps"
+        )
     if params["model_warmup_steps"] < 0:
-        raise ValueError("Warmup count must be nonnegative")
+        raise ValueError("runtime.warmup_steps must be nonnegative")
     if params["execution_mode"] == "timestamp" and params["backend"] != "torch":
-        raise ValueError("Timestamp scheduling requires full PyTorch chunks")
+        raise ValueError("execution.mode=timestamp requires model.backend=torch")
     if params["gripper_motor_id"] not in (0, 1):
-        raise ValueError("gripper_motor_id must be 1 (left) or 0 (right)")
+        raise ValueError("observation.gripper_motor_id must be 1 (left) or 0 (right)")
     for key in ("inference_timeout_s", "model_startup_timeout_s"):
         if not math.isfinite(params[key]) or params[key] <= 0:
-            raise ValueError(f"{key} must be finite and positive")
+            raise ValueError(f"{CONFIG_PATHS[key]} must be finite and positive")
     if params["backend"] not in ("torch", "tensorrt"):
-        raise ValueError("Select backend torch/tensorrt")
+        raise ValueError("model.backend must be torch or tensorrt")
     for key in ("trt_precision", "torch_precision"):
         if params[key] not in ("fp32", "fp16"):
-            raise ValueError(f"{key} must be fp32 or fp16")
+            raise ValueError(f"{CONFIG_PATHS[key]} must be fp32 or fp16")
     device = params["device"]
     is_cuda = device == "cuda" or (device.startswith("cuda:") and device[5:].isdecimal())
     if not is_cuda and (device != "cpu" or params["backend"] != "torch"):
-        raise ValueError("Select a CUDA device or use PyTorch CPU")
+        raise ValueError("runtime.device must be CUDA or cpu with model.backend=torch")
     if params["torch_precision"] == "fp16" and (not is_cuda or params["backend"] != "torch"):
-        raise ValueError("torch_precision fp16 requires PyTorch on CUDA")
+        raise ValueError("model.torch.precision=fp16 requires PyTorch on CUDA")
     model_key = "checkpoint_path" if params["backend"] == "torch" else "export_path"
     for key in ("worker_python", model_key, "record_dir", "image_topic"):
         if not params[key].strip():
-            raise ValueError(f"{key} cannot be empty")
+            raise ValueError(f"{CONFIG_PATHS[key]} cannot be empty")

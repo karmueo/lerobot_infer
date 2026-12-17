@@ -144,14 +144,16 @@ docker compose build \
 
 退出其他推理、控制和遥操程序。核对 [ACT 配置](src/lerobot_infer/config/act_joints.yaml)，容器工作目录为 `/ws`。
 
+推理 YAML 仅支持分层格式。已有自定义文件请按[推理配置迁移说明](src/lerobot_infer/README.md#infer-config)更新。控制 YAML 和启动参数保持原格式。
+
 <a id="table-7"></a>
 
 表 7 ACT 预测配置
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
-| `checkpoint_path` | 加载 PyTorch 权重 | 输入目录 | 必填，指向 `outputs/train` 下含 `config.json` 和 `model.safetensors` 的 `pretrained_model` 目录 |
-| `record_enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，[定长验证](src/lerobot_infer/test/predict_only.py)要求 `true` |
+| `model.torch.checkpoint_path` | 加载 PyTorch 权重 | 输入目录 | 必填，指向 `outputs/train` 下含 `config.json` 和 `model.safetensors` 的 `pretrained_model` 目录 |
+| `diagnostics.recording.enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，[定长验证](src/lerobot_infer/test/predict_only.py)要求 `true` |
 
 ```bash
 # 用实机观测完成 100 次 ACT 预测，不启动控制节点

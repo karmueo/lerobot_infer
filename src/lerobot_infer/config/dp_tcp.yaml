@@ -1,64 +1,90 @@
 # RM75B 抓取中心相对回合首帧的 DP。仅预测，通过会话服务开始。
-# 策略可选 diffusion（扩散策略）或 act（动作分块 Transformer），须与模型和动作空间匹配。
-policy_type: diffusion
-# diffusion 仅支持 episode_start_tcp（相对回合首帧的 TCP 位姿），act 仅支持 joint（关节空间）。
-action_space: episode_start_tcp
-image_topic: /usb_camera/wrist/image_raw/compressed
-# TCP 模式必填，指定机械臂末端与抓取中心（TCP）之间的固定变换标定文件。
-robot_tcp_calibration: src/lerobot_infer/config/T_end_tcp.local.yaml
-# torch 使用 PyTorch，tensorrt 使用 TensorRT。diffusion 或 timestamp 模式仅支持 torch。
-backend: torch
-# 模型子进程使用的 Python 解释器，所在环境需安装推理依赖。
-worker_python: /opt/infer/bin/python
-# cuda 使用默认显卡，cuda:N 指定可见显卡编号（从 0 开始）。cpu 仅限 torch FP32。
-device: cuda:0
-# PyTorch 模型目录，包含最后一次保存的检查点的权重和配置。
-checkpoint_path: outputs/train/dp_tcp/checkpoints/last/pretrained_model
-# fp32 使用单精度，fp16 启用混合精度，仅支持 CUDA 上的 PyTorch。
-torch_precision: fp32
-# 仅影响 DP 的 U-Net。启用 CUDA Graph、短序列卷积转换和 FP16 常驻权重。
-dp_optimize: true
-# DDPM 去噪次数，不得超过训练步数。恢复当前模型原始推理时将上项设为 false、此项设为 50。
-dp_num_inference_steps: 20
-# TensorRT 导出模型路径，当前使用 PyTorch，留空即可。
-export_path: ""
-# TensorRT 精度可选 fp32（单精度）或 fp16（半精度），使用 torch 时不生效。
-trt_precision: fp32
-# 模型预热推理次数，取非负整数，0 表示跳过预热。
-model_warmup_steps: 2
-# true 在推理间隙保持 CUDA 设备活跃，false 关闭保活。仅对 CUDA 设备生效。
-cuda_keepalive: true
 
-# 机械臂动作标签由策略决定。diffusion 仅支持 future_state（未来实测 TCP 位姿），act 仅支持 command（关节指令）。
-arm_action_source: future_state
-# 夹爪动作标签可选 future_state（未来实测开度）、command（开度指令）或 unspecified（未指定）。
-# diffusion 仅支持 future_state。act 的八维动作模型使用 timestamp 时不能选 unspecified。
-gripper_action_source: future_state
-# 仅支持 1，即首个动作标签对应观测后的下一帧。
-action_offset_steps: 1
-# 夹爪电机 ID 可选 1（左夹爪）或 0（右夹爪）。
-gripper_motor_id: 1
+# 策略与动作空间
+policy:
+  # ACT 使用 act，扩散策略使用 diffusion。
+  type: diffusion
+  # ACT 使用 joint（关节角），DP 使用 episode_start_tcp（相对回合首帧的 TCP 位姿）。
+  action_space: episode_start_tcp
+  diffusion:
+    # 仅优化 DP 的 U-Net，启用 CUDA Graph、短序列卷积转换和 FP16 常驻权重，需要 CUDA。
+    optimize: true
+    # DDPM 去噪步数，不得超过训练步数。恢复原始推理时将 optimize 设为 false、此项设为 50。
+    num_inference_steps: 20
 
-# fifo 按顺序逐步处理预测轨迹，timestamp 按观测时间戳调度。实机两种模式均可用，fifo 可能滞后或停顿。
-execution_mode: timestamp
-# 每次预测的动作步数，diffusion 固定为 8，act 固定为 50。
-prediction_steps: 8
-# 预测轨迹采样率仅支持 30 帧/秒，相邻动作间隔约 33.3 毫秒。
-trajectory_fps: 30
-# 预测发布循环频率仅支持 30 Hz。
-control_frequency: 30
-# 请求下一段预测前的轨迹步数，取整数，须满足 1 ≤ replan_steps < max_execution_steps。
-replan_steps: 4
-# 每段轨迹最多使用 8 步，须大于 replan_steps 且不超过 prediction_steps。
-max_execution_steps: 8
+# 推理后端与模型文件
+model:
+  # 可选 torch 或 tensorrt。DP 和 timestamp 调度仅支持 torch。
+  backend: torch
+  torch:
+    # PyTorch 权重目录，torch 后端必填，从 config.json 读取 n_obs_steps。
+    checkpoint_path: outputs/train/dp_tcp/checkpoints/last/pretrained_model
+    # 可选 fp32 或 fp16，fp16 仅支持 CUDA 上的 PyTorch。
+    precision: fp32
+  tensorrt:
+    # TensorRT 完整导出包路径，仅 tensorrt 后端必填。
+    export_path: ""
+    # TensorRT 引擎精度，可选 fp32 或 fp16。
+    precision: fp32
 
-# 单次推理的等待上限，单位为秒，须为有限正数。
-inference_timeout_s: 30.0
-# 模型子进程启动后等待模型就绪的时限，单位为秒，须为有限正数。
-model_startup_timeout_s: 120.0
-# true 录制回合数据以供离线分析，false 关闭录制。
-record_enabled: true
-# 录制文件的保存目录，当前使用相对路径。
-record_dir: outputs/records
-# true 启用推理各阶段的耗时统计，false 关闭统计。
-profiling_enabled: true
+# 运行环境
+runtime:
+  # 模型子进程的 Python 解释器，需安装推理依赖。
+  worker_python: /opt/infer/bin/python
+  # 可选 cuda、cuda:N 或 cpu，CPU 仅支持 PyTorch FP32。
+  device: cuda:0
+  # 预热推理次数，非负整数，0 表示跳过。
+  warmup_steps: 2
+  # 在推理间隙保持 CUDA 设备活跃，降低唤醒延迟。
+  cuda_keepalive: true
+
+# 观测与硬件
+observation:
+  # 腕相机的 1920 × 1080 JPEG 压缩图像话题。
+  image_topic: /usb_camera/wrist/image_raw/compressed
+  # TCP 模式必填，指定机械臂末端到抓取中心的固定变换标定文件。
+  robot_tcp_calibration: src/lerobot_infer/config/T_end_tcp.local.yaml
+  # 夹爪电机 ID，1 为左侧，0 为右侧。
+  gripper_motor_id: 1
+
+# 动作标签
+action:
+  # ACT 使用目标指令 command，DP 使用未来实测位姿 future_state。
+  arm_source: future_state
+  # DP 仅支持 future_state（未来实测开度）。ACT 也可选 command，八维 timestamp 模型禁用 unspecified。
+  gripper_source: future_state
+  # 仅支持 1，首个动作对应观测后的下一采样步。
+  offset_steps: 1
+
+# 轨迹执行与调度
+execution:
+  # timestamp 按观测时间戳插值调度，fifo 按顺序执行，可能出现滞后。
+  mode: timestamp
+  # 预测步数，ACT 固定为 50，DP 固定为 8。
+  prediction_steps: 8
+  # 轨迹采样率，固定为 30 Hz。
+  trajectory_fps: 30
+  # 预测发布循环频率，固定为 30 Hz。
+  control_frequency: 30
+  # 重规划间隔，须满足 1 ≤ replan_steps < max_execution_steps。
+  replan_steps: 4
+  # 单段轨迹最多执行步数，不得超过 prediction_steps。
+  max_execution_steps: 8
+
+# 超时设置（秒）
+timeout:
+  # 单次推理等待上限，须为有限正数，不改变轨迹有效期。
+  inference_s: 30.0
+  # 等待模型子进程就绪的时限，须为有限正数。
+  model_startup_s: 120.0
+
+# 录制与性能统计
+diagnostics:
+  recording:
+    # 是否录制回合观测与动作数据。
+    enabled: true
+    # 录制父目录，相对路径以启动工作目录为基准。
+    directory: outputs/records
+  profiling:
+    # 是否统计推理各阶段耗时。
+    enabled: true
