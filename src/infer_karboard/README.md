@@ -1,89 +1,90 @@
-# infer_karboard
+# infer_karboard 键盘控制
 
-本指南适用于 `infer_karboard` 0.1.0 和 ROS 2 Humble。在 Bash 交互终端中按键，调用 `lerobot_control` 提供的推理、急停和位姿服务。键盘包依赖 `rclpy`、`std_msgs` 和 `std_srvs`。以下命令均从工作区根目录执行。见[包依赖](package.xml)和[推理包使用指南](../lerobot_infer/README.md)。
+## 目录
 
-## 1.1 构建键盘包
+- [1 概述](#sec-1)
+- [2 构建](#sec-2)
+- [3 启动](#sec-3)
+- [附录](#appendix)
+  - [表格名录](#table-index)
 
-```bash
-# 加载 ROS 2 Humble 环境
-source \
-  /opt/ros/humble/setup.bash
-```
+<a id="sec-1"></a>
 
-表 1 `source` 参数
+## 1 概述
 
-| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
-| --- | --- | --- | --- |
-| 脚本路径 | 在当前 Bash 会话加载环境 | 输入文件 | 必填，使用可读的 `setup.bash` |
-| 脚本参数 | 设置被加载脚本的位置参数 | 输入值 | 可省略，本指南中的环境脚本无需传参 |
+`infer_karboard` 通过 ROS 2 服务控制推理回合，并显示反馈提示。
 
-```bash
-# 构建键盘控制包
-colcon build \
-  --packages-select infer_karboard
-```
+<a id="sec-2"></a>
 
-表 2 `colcon build` 参数
+## 2 构建
 
-| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
-| --- | --- | --- | --- |
-| `--packages-select` | 构建指定的包 | 输入值 | 省略时不按包名筛选，接受包名列表 |
-| `--build-base` | 指定构建目录 | 输入兼输出目录 | 默认 `build` |
-| `--install-base` | 指定安装目录 | 输出目录 | 默认 `install`，修改后需加载该目录下的 `setup.bash` |
-| `--merge-install` | 为各包使用同一安装前缀 | 行为控制项 | 默认按包隔离 |
-| `--symlink-install` | 构建时尽可能使用符号链接 | 行为控制项 | 默认关闭 |
-| `--test-result-base` | 指定测试结果的基目录 | 输出目录 | 默认跟随 `--build-base` |
-| `--continue-on-error` | 构建出错后继续处理其余可构建的包 | 行为控制项 | 默认关闭 |
-| `-h`、`--help` | 显示子命令帮助和当前安装的扩展选项 | 标准输出 | 默认关闭 |
+从 x86_64 主机的工作区根目录按[统一构建步骤](../../README.md#sec-2)准备 ROS 2 Humble 镜像。镜像已包含本包及其依赖，以下命令也在工作区根目录执行。
 
-包发现、包筛选和执行器的其他选项见[推理包的构建参数表](../lerobot_infer/README.md#1-环境与构建)。
+<a id="sec-3"></a>
 
-## 1.2 启动推理服务
+## 3 启动
 
-按推理包指南[配置模型](../lerobot_infer/README.md#3-配置推理)并[组合启动推理和控制节点](../lerobot_infer/README.md#4-启动推理)。首次联调请先确认启动日志显示 `control_enabled=False`。两份[控制配置](../lerobot_control/README.md)默认仅预测。启用实机控制后，按 `s` 会驱动机械臂和夹爪。
+先按[组合启动步骤](../../README.md#sec-4)启动两个节点。确认 `Model ready` 和 `control_enabled` 的实际值。**开启实机控制时，按 `s` 会驱动设备，按 `h` 会打开夹爪并尝试回位。**
 
-## 1.3 启动键盘节点并操作
-
-另开一个 Bash 终端，使用与推理终端相同的 `ROS_DOMAIN_ID`。环境脚本参数见表 1。
+在 x86 主机的第二个交互终端执行，保留终端一运行。这里用 `predict` 的容器环境运行键盘程序，覆盖默认预测命令。不要加 `-T`。
 
 ```bash
-# 加载工作区环境
-source \
-  install/setup.bash
-```
-
-```bash
-# 启动键盘节点
-ros2 run \
+# 连接同一 ROS 域中的控制节点
+docker compose run \
+  --rm \
+  predict \
+  ros2 run \
   infer_karboard \
   infer_karboard
 ```
 
-表 3 `ros2 run` 参数和运行环境
+<a id="table-1"></a>
 
-| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
+表 1 一次性容器参数
+
+| **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
-| 包名 | 定位已安装的 ROS 2 包 | 输入值 | 必填，此处为 `infer_karboard` |
-| 可执行文件名 | 选择包内要运行的程序 | 输入值 | 必填，此处为 `infer_karboard` |
-| 可执行文件参数 | 将余下的参数转交给节点 | 输入值 | 可省略。键盘节点无自定义命令行参数，可接受标准 `--ros-args` |
-| `--prefix` | 在可执行文件前附加命令 | 输入值 | 未设置。含空格时将整个前缀加引号，并放在位置参数之前 |
-| `-h`、`--help` | 显示子命令帮助 | 标准输出 | 默认关闭 |
-| `ROS_DOMAIN_ID` | 设置发现推理服务所用的 ROS 域 | 环境变量 | 未设置时使用 ROS 2 默认域。显式设置时使用与推理终端相同的整数 |
-| 标准输入 | 接收终端按键 | 交互终端 | 必须连接交互终端 |
+| `--rm` | 退出后删除容器 | 行为控制项 | 默认保留容器 |
+| `服务名` | 选择运行环境 | 输入值 | 必填，`predict` 或 `infer` 共享主机网络，`test` 隔离网络 |
+| `命令及参数…` | 覆盖服务命令 | 输入值 | 省略时使用 [Compose](../../compose.yaml) 的 `command` |
 
-节点启动后会显示中文按键清单。保持该终端获得焦点，按下表中的按键即发送请求，无需回车。每条命令结束后，终端会显示执行结果并重新打印按键清单。若提示服务未就绪，等服务就绪后重新按键。按 `Ctrl+C` 退出键盘节点。见[可执行入口](setup.py)和[键盘节点](infer_karboard/node.py)。
+<a id="table-2"></a>
 
-键盘会显示 `/lerobot_infer/feedback_notice` 上的中断和恢复提示。若启动或运行期间关节反馈中断、所选夹爪重连或同步观测丢失，等到终端提示反馈连续稳定 0.5 秒，再确认现场并按小写 `s` 重新开始。中断期间按键不会预约启动。
+表 2 键盘启动参数
 
-表 4 按键与 ROS 2 服务
-
-| 按键 | ROS 2 服务 | 操作 | 类型 |
+| **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
-| `s` | `/lerobot_infer/start_inference` | 检查模型和观测后开始推理 | `std_srvs/srv/Trigger` |
-| `e` | `/lerobot_infer/stop_inference` | 停止推理和后续下发，取消未提交的回位。已提交的回位可能仍在执行，此时返回失败 | `std_srvs/srv/Trigger` |
-| `b` | `/lerobot_infer/emergency_stop` | 立即锁定并请求停止推理。真机模式同时向 `/rm_driver/move_stop_cmd` 发布轨迹停止指令。任一侧未确认都会报告失败 | `std_srvs/srv/Trigger` |
-| `c` | `/lerobot_infer/clear_emergency_stop` | 确认推理停止、位姿操作结束后解除锁定。真机模式还需驱动成功回执。解除后按 `s` 重新开始推理 | `std_srvs/srv/Trigger` |
-| `i` | `/lerobot_infer/set_initial_pose` | 在真机待机且关节反馈有效时，将当前位置保存为初始位姿 | `std_srvs/srv/Trigger` |
-| `h` / `H` | `/lerobot_infer/return_home` | 停止推理，先发送夹爪全开指令，收到开度至少 98% 的新反馈后再回位。3 秒内未确认则取消回位。带夹爪策略只打开 `gripper_motor_id` 指定的夹爪 | `std_srvs/srv/Trigger` |
+| `包名` | 定位 ROS 包 | 输入值 | 必填，`infer_karboard` |
+| `可执行文件` | 选择键盘客户端 | 输入值 | 必填，`infer_karboard` |
+| `无` | 客户端无需额外参数 | 标准输入 | 交互终端按键 |
 
-服务的执行条件和返回值见[控制节点的服务实现](../lerobot_control/lerobot_control/node.py)。
+[键盘节点](infer_karboard/node.py)订阅 `/lerobot_infer/feedback_notice`（`std_msgs/msg/String`），调用 [lerobot_control](../lerobot_control/README.md#sec-3) 提供的六个 `std_srvs/srv/Trigger` 服务。下表服务名统一加前缀 `/lerobot_infer/`。
+
+<a id="table-3"></a>
+
+表 3 键盘操作与服务
+
+| **按键** | **服务名** | **操作** |
+| --- | --- | --- |
+| `s` | `start_inference` | 开始推理。反馈中断后，等待恢复待机提示再手动开始 |
+| `e` | `stop_inference` | 停止推理和后续下发，已提交的回位可能继续执行 |
+| `b` | `emergency_stop` | 锁定并请求停止，实机模式同时请求驱动停止轨迹，须核对回执 |
+| `c` | `clear_emergency_stop` | 确认停止后解除锁定，推理不会自动恢复 |
+| `i` | `set_initial_pose` | 实机待机时保存当前关节角为初始位姿 |
+| `h` / `H` | `return_home` | 实机模式下停止推理并打开夹爪，3 秒内确认开度至少 98% 后才回位 |
+
+按键无需回车。**`Ctrl+C` 只退出键盘，推理可能仍在运行。** 先按 `e` 确认停止并核对设备反馈，再退出键盘。启用录制时，等终端一显示 `Recording finalized` 后再按 `Ctrl+C` 关闭组合服务。停止推理不会自动回位。
+
+反馈中断后，等反馈连续稳定 0.5 秒并提示恢复待机，再手动开始。急停未确认时按[控制节点说明](../lerobot_control/README.md#sec-3)处理。
+
+<a id="appendix"></a>
+
+## 附录
+
+<a id="table-index"></a>
+
+### 表格名录
+
+- [表 1 一次性容器参数](#table-1)
+- [表 2 键盘启动参数](#table-2)
+- [表 3 键盘操作与服务](#table-3)

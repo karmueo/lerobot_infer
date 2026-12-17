@@ -1,0 +1,6 @@
+# 在线构建所需的 LeRobot 推理包版本。
+repositories:
+  lerobot:
+    type: git
+    url: https://github.com/karmueo/lerobot.git
+    version: 07c60063d5bf60511d9d5ad601a73f1dc33eade6

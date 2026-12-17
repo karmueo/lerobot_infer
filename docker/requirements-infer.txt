@@ -1,0 +1,9 @@
+# RTX 5090 上的模型进程及回放测试依赖。
+torch==2.12.1
+torchvision==0.27.1
+diffusers==0.39.0
+numpy==2.2.6
+opencv-python-headless==4.13.0.92
+pytest==9.2.0
+pyyaml==6.0.3
+pyarrow==26.0.0

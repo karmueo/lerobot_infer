@@ -3,16 +3,17 @@
 policy_type: diffusion
 # diffusion 仅支持 episode_start_tcp（相对回合首帧的 TCP 位姿），act 仅支持 joint（关节空间）。
 action_space: episode_start_tcp
+image_topic: /usb_camera/wrist/image_raw/compressed
 # TCP 模式必填，指定机械臂末端与抓取中心（TCP）之间的固定变换标定文件。
-robot_tcp_calibration: /home/scl/work/handumi-sw/ros2/src/umi_teleop/config/T_end_tcp.local.yaml
+robot_tcp_calibration: src/lerobot_infer/config/T_end_tcp.local.yaml
 # torch 使用 PyTorch，tensorrt 使用 TensorRT。diffusion 或 timestamp 模式仅支持 torch。
 backend: torch
 # 模型子进程使用的 Python 解释器，所在环境需安装推理依赖。
-worker_python: /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python
+worker_python: /opt/infer/bin/python
 # cuda 使用默认显卡，cuda:N 指定可见显卡编号（从 0 开始）。cpu 仅限 torch FP32。
 device: cuda:0
 # PyTorch 模型目录，包含最后一次保存的检查点的权重和配置。
-checkpoint_path: /home/scl/work/lerobot_infer/outputs/checkpoints/last/pretrained_model
+checkpoint_path: outputs/train/dp_tcp/checkpoints/last/pretrained_model
 # fp32 使用单精度，fp16 启用混合精度，仅支持 CUDA 上的 PyTorch。
 torch_precision: fp32
 # 仅影响 DP 的 U-Net。启用 CUDA Graph、短序列卷积转换和 FP16 常驻权重。

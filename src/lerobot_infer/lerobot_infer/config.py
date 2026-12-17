@@ -1,10 +1,11 @@
+"""读取并校验推理配置，提供模型参数和观测同步常量。"""
+
 import math
 from pathlib import Path
 
-_ROOT = "/home/scl/work/lerobot"
-
 # 旧版完整 ACT 配置没有这些字段，调度参数仍需逐项填写。
 MODEL_DEFAULTS = {
+    "image_topic": "/usb_camera/image_raw/compressed",  # 兼容旧版单相机配置。
     "dp_optimize": False,
     "dp_num_inference_steps": 50,
     "policy_type": "act",
@@ -33,7 +34,7 @@ PARAMETERS = {
     "control_frequency": 30,
     "replan_steps": 5,
     "max_execution_steps": 21,
-    "worker_python": f"{_ROOT}/.venv/bin/python",
+    "worker_python": "/opt/infer/bin/python",
     "record_enabled": False,
     "record_dir": "outputs",
     "inference_timeout_s": 1.0,
@@ -169,6 +170,6 @@ def validate_execution(params):
     if params["torch_precision"] == "fp16" and (not is_cuda or params["backend"] != "torch"):
         raise ValueError("torch_precision fp16 requires PyTorch on CUDA")
     model_key = "checkpoint_path" if params["backend"] == "torch" else "export_path"
-    for key in ("worker_python", model_key, "record_dir"):
+    for key in ("worker_python", model_key, "record_dir", "image_topic"):
         if not params[key].strip():
             raise ValueError(f"{key} cannot be empty")

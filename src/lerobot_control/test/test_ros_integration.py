@@ -1,4 +1,4 @@
-"""ROS graph integration tests with an isolated domain and simulated devices."""
+"""在隔离的本机 ROS 域内用模拟设备验证推理、控制和键盘交互。"""
 
 import json
 import os
@@ -72,7 +72,9 @@ class RosGraph:
         self.robot = Node("simulated_robot")
         self.executor.add_node(self.robot)
         self.joints = self.robot.create_publisher(JointState, "/joint_states", 10)
-        self.image = self.robot.create_publisher(CompressedImage, "/usb_camera/image_raw/compressed", 10)
+        self.image = self.robot.create_publisher(
+            CompressedImage, params.get("image_topic", PARAMETERS["image_topic"]), 10
+        )
         self.aggregate_gripper_state = self.robot.create_publisher(Dex1Opening, "/motion_control/gripper_feedback", 10)
         self.side = "left" if params["gripper_motor_id"] == 1 else "right"
         self.epochs = (4, 0) if self.side == "left" else (0, 7)
@@ -221,8 +223,9 @@ def recording(request, tmp_path, monkeypatch):
             monkeypatch.setattr(Recorder, "_write", lambda self: self.finished.wait())
         elif mode == "disk_error":
             parent.write_text("Not a directory")
-        elif mode != "disabled" and not Path(os.environ.get("HANDUMI_ROOT", "/home/scl/work/handumi-sw")).is_dir():
-            pytest.skip("HandUMI writer not installed")
+        elif mode != "disabled" and not os.environ.get("HANDUMI_PYTHON"):
+            pytest.importorskip("av")
+            pytest.importorskip("pyarrow")
     return mode
 
 
@@ -263,7 +266,10 @@ def graph(request, monkeypatch, tmp_path, state_dim, arm_command_mode, recording
     monkeypatch.setitem(PARAMETERS, "checkpoint_path", "fake-model")
     monkeypatch.setitem(PARAMETERS, "gripper_motor_id", motor_id)
     monkeypatch.setenv("ROS_DOMAIN_ID", "107")
+    monkeypatch.delenv("ROS_STATIC_PEERS", raising=False)
+    monkeypatch.delenv("FASTRTPS_DEFAULT_PROFILES_FILE", raising=False)
     monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.delenv("ROS_AUTOMATIC_DISCOVERY_RANGE", raising=False)
     monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path))
     rclpy.init()
     setup = None
@@ -784,6 +790,27 @@ def test_recording_switch_and_default_path(graph, recording, tmp_path):
         assert (recorder.path / "diagnostics/events.jsonl").is_file()
 
 
+@pytest.mark.parametrize("graph", [False], indirect=True)
+@pytest.mark.parametrize("state_dim", [7])
+def test_timestamp_start_with_delayed_joint_stamp(graph, state_dim):
+    """用模拟 ROS 图和七轴状态验证刚收到的旧时间戳会阻止启动并给出诊断。"""
+    from lerobot_infer.trajectory import ActionSchedule
+
+    node = graph.gateway
+    node.schedule = ActionSchedule(dict(PARAMETERS, execution_mode="timestamp"))
+    # 模拟相机与关节同步，但发布端时间落后本机 65 ms。
+    stamp = node.get_clock().now().nanoseconds - 65_000_000
+    now = time.monotonic()
+    node.image = (stamp, now, CompressedImage())
+    node.joints.clear()
+    node.joints.append((stamp, now, [0.0] * state_dim))
+    assert node._observation(now) is not None
+    result = node._set_session(SetSession.Request(session_id=1, start=True), SetSession.Response())
+    assert not result.success and not node.running
+    assert "消息时间戳" in result.message and "距上次接收" in result.message
+    assert "50 ms" in result.message
+
+
 @pytest.mark.parametrize("graph,state_dim", [(False, 7), (False, 8)], indirect=["graph"])
 @pytest.mark.parametrize("recording", ["enabled"], indirect=True)
 def test_timestamp_prediction_diagnostics(graph, state_dim):
@@ -832,6 +859,31 @@ def test_camera_rejects_bad_timestamps_and_recovers(graph, monkeypatch):
     now -= 10_000_000_000
     send_image(now)
     assert node.image[0] == now
+
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
+@pytest.mark.parametrize("state_dim", [8])
+def test_delayed_wrist_image_matches_capture_time(graph, monkeypatch):
+    """用 200 Hz 关节和 50 Hz 夹爪反馈验证跨机延迟下的匹配及过期保护。"""
+    node = graph.gateway
+    node.joints.clear()
+    node.selected_gripper_states.clear()
+    node.image = None
+    stamp = 1_000_000_000  # 模拟两端已同步的 ROS 时间，单位为纳秒。
+    clock = SimpleNamespace(now=lambda: rclpy.time.Time(nanoseconds=stamp))
+    monkeypatch.setattr(node, "get_clock", lambda: clock)
+    image_header = Header(stamp=clock.now().to_msg())
+    for i in range(31):
+        stamp = 1_000_000_000 + i * 5_000_000
+        node._on_joints(JointState(header=Header(stamp=clock.now().to_msg()),
+                                   name=list(JOINT_NAMES), position=[i / 100] * 7))
+        if i % 4 == 0:
+            node._on_gripper_state(Dex1Opening(opening=i / 100, left_feedback_epoch=1))
+
+    node._on_image(CompressedImage(header=image_header, data=b"jpeg"))
+    assert node._observation(time.monotonic())[2] == [0.0] * 8
+    stamp += 101_000_000
+    assert node._observation(time.monotonic()) is None
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)

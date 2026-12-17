@@ -1,0 +1,17 @@
+# 仅发送构建所需源码和可选的离线依赖，避免上传模型和录制数据。
+**
+!src/
+!src/**
+!docker/
+!docker/**
+!.deps/lerobot/src/lerobot/**
+!.deps/lerobot/pyproject.toml
+!.deps/lerobot/setup.py
+!.deps/lerobot/README.md
+!.deps/lerobot/LICENSE
+!.deps/runtime/**
+**/__pycache__
+**/.pytest_cache
+**/*.egg-info
+**/*.local.yaml
+.deps/runtime/record/handumi.pth

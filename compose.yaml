@@ -1,0 +1,52 @@
+# 在有线局域网上运行 Humble 推理，测试服务完全隔离网络。
+x-app: &app
+  image: lerobot-infer:humble
+  pull_policy: never
+  init: true
+  gpus: all
+  user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  network_mode: host
+  environment:
+    ROS_DOMAIN_ID: "42"
+    HOME: /tmp
+    USER: infer
+    TZ: Asia/Shanghai
+    RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    FASTRTPS_DEFAULT_PROFILES_FILE: /etc/fastdds.xml
+    RMW_FASTRTPS_PUBLICATION_MODE: ASYNCHRONOUS
+  volumes:
+    - ./outputs/train:/ws/outputs/train:ro
+    - ./outputs/records:/ws/outputs/records
+    - ./src/lerobot_infer:/ws/src/lerobot_infer:ro
+    - ./src/lerobot_control/config:/ws/src/lerobot_control/config:ro
+
+services:
+  infer:
+    <<: *app
+    build:
+      context: .
+      args:
+        RUNTIME: ${RUNTIME:-online}
+    command: ["ros2", "launch", "lerobot_control", "lerobot_control.launch.py", "config:=/ws/src/lerobot_infer/config/act_joints.yaml", "control_config:=/ws/src/lerobot_control/config/act_joints.yaml"]
+  predict:
+    <<: *app
+    profiles: [tools]
+    command: ["python3", "src/lerobot_infer/test/predict_only.py", "--config", "src/lerobot_infer/config/act_joints.yaml", "--live", "--requests", "100"]
+  test:
+    image: lerobot-infer:humble
+    pull_policy: never
+    profiles: [tools]
+    network_mode: none
+    environment:
+      ROS_LOCALHOST_ONLY: "1"
+      ROS_DOMAIN_ID: "107"
+    command:
+      - bash
+      - -ec
+      - |
+        # 仅把 OpenCV 的稳定 ABI 模块提供给 ROS 测试，不混入模型环境的 numpy 和 torch。
+        mkdir -p /tmp/ros-test
+        ln -s /opt/infer/lib/python3.12/site-packages/cv2 /tmp/ros-test/cv2
+        PYTHONPATH=/tmp/ros-test:$$PYTHONPATH colcon test --base-paths src --merge-install --python-testing pytest --return-code-on-test-failure || { colcon test-result --verbose; exit 1; }
+        colcon test-result --verbose
+        PYTHONPATH=/ws/src/lerobot_infer /opt/infer/bin/python -m pytest -q -rs src/lerobot_infer/test

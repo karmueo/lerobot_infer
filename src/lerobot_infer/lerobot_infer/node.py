@@ -1,4 +1,4 @@
-"""Synchronized observations, model scheduling and joint predictions."""
+"""同步相机、关节和夹爪观测，调度模型推理并发布预测。"""
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -69,7 +69,8 @@ class InferNode(Node):
         self.feedback_offsets = []
         self.inference_timeout = params["inference_timeout_s"]
         startup_timeout = params["model_startup_timeout_s"]
-        self.joints = deque(maxlen=16)
+        # 200 Hz 关节反馈需覆盖图像跨机传输期间的历史，匹配仍受新鲜度和同步阈值限制。
+        self.joints = deque(maxlen=64)
         self.selected_gripper_states = deque(maxlen=16)
         self.image = None
         self.history = deque(maxlen=0)
@@ -88,7 +89,7 @@ class InferNode(Node):
         image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         command = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(JointState, "/joint_states", self._on_joints, sensor)
-        self.create_subscription(CompressedImage, "/usb_camera/image_raw/compressed", self._on_image, image_qos)
+        self.create_subscription(CompressedImage, params["image_topic"], self._on_image, image_qos)
         self.create_subscription(
             Dex1Opening, f"/motion_control/{self.gripper_side}_gripper_state", self._on_gripper_state, sensor,
         )
@@ -284,13 +285,24 @@ class InferNode(Node):
         self._stop_run(message)
         self.get_logger().error(message)
 
-    def _joint_stream_fresh(self, now):
+    def _joint_stream_error(self, now):
+        """按单调时间 now 检查最新关节反馈，合格时返回 None，否则返回拒绝原因。"""
         if not self.joints:
-            return False
+            return "尚未收到有效的 RM75 关节反馈，请检查 /joint_states。"
         stamp, received, positions = self.joints[-1]
+        # 有符号的时间差可区分消息滞后和时间戳超前。
         age_ns = self.get_clock().now().nanoseconds - stamp
-        return (now - received <= SYNC_SLOP_NS * 1e-9 and abs(age_ns) <= SYNC_SLOP_NS
-                and within_limits(positions))
+        if now - received > SYNC_SLOP_NS * 1e-9 or abs(age_ns) > SYNC_SLOP_NS:
+            return (f"RM75 关节反馈超时。ROS 当前时间减去消息时间戳为 {age_ns / 1e6:+.1f} ms，"
+                    f"距上次接收 {(now - received) * 1000:.1f} ms，允许偏差 {SYNC_SLOP_NS / 1e6:g} ms。"
+                    "请检查两端时钟同步和 /joint_states 传输延迟。")
+        if not within_limits(positions):
+            return "RM75 关节反馈超出关节角限制。"
+        return None
+
+    def _joint_stream_fresh(self, now):
+        """返回单调时间 now 对应的最新关节反馈是否及时且在限位内。"""
+        return self._joint_stream_error(now) is None
 
     def _lost_feedback(self, now, reason):
         self.recovery = FeedbackRecovery(now, self.generation)
@@ -332,8 +344,10 @@ class InferNode(Node):
         now = time.monotonic()
         if self.recovery and not self._check_recovery(now):
             return _result(response, False, "等待反馈连续稳定 0.5 秒，恢复后请重新按 s。")
-        if self._monitor_feedback and not self._joint_stream_fresh(now):
-            return _result(response, False, "等待最新的 RM75 关节反馈。")
+        if self._monitor_feedback:
+            error = self._joint_stream_error(now)
+            if error:
+                return _result(response, False, error)
         if self._observation(time.monotonic()) is None:
             if self.uses_gripper:
                 return _result(response, False, "正在等待最新且时间同步的关节、夹爪开度和右腕相机 JPEG 图像。")

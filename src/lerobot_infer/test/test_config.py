@@ -1,3 +1,5 @@
+"""验证推理参数、旧版配置兼容性和调度限制。"""
+
 from pathlib import Path
 
 import pytest
@@ -5,6 +7,17 @@ import yaml
 
 from lerobot_infer.config import PARAMETERS, load_config, validate_execution
 from lerobot_infer.trajectory import ActionSchedule
+
+
+def test_wrist_topic_and_legacy_default(control_yaml):
+    """验证双相机模板使用腕相机，旧配置保留单相机话题，拒绝空话题。"""
+    params = yaml.safe_load(control_yaml.read_text())
+    assert params.pop("image_topic") == "/usb_camera/wrist/image_raw/compressed"
+    control_yaml.write_text(yaml.safe_dump(params))
+    assert load_config(control_yaml)["image_topic"] == "/usb_camera/image_raw/compressed"
+    control_yaml.write_text(yaml.safe_dump(dict(params, image_topic=" ")))
+    with pytest.raises(ValueError, match="image_topic"):
+        load_config(control_yaml)
 
 
 @pytest.mark.parametrize("backend,key", [("torch", "checkpoint_path"), ("tensorrt", "export_path")])

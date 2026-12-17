@@ -1,4 +1,4 @@
-# RM75B 关节空间的 ACT 预测配置，启动后处于待机状态，通过会话服务开始。
+# x86_64 / Humble Docker 上的 RM75B 关节空间 ACT 预测配置，从工作区根目录启动。
 # 使用 ACT（Action Chunking with Transformers）策略预测动作序列，另支持 diffusion。
 policy_type: act
 # 状态与动作使用关节空间语义（机械臂 7 轴关节角，ACT 模型使用 joint）。
@@ -6,11 +6,13 @@ action_space: joint
 # 使用 PyTorch 后端加载模型并执行推理（另支持 tensorrt，但 timestamp 模式仅支持 torch）。
 backend: torch
 # 模型子进程使用的 Python 解释器路径，须可执行且环境内已安装推理依赖。
-worker_python: /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python
+worker_python: /opt/infer/bin/python
 # 推理计算设备，此处使用第 0 张 CUDA 显卡（支持 cuda / cuda:编号，FP32 可用 cpu）。
 device: cuda:0
 # PyTorch 模型权重目录（torch 后端必填），支持直接指向 pretrained_model，并从中读取 config.json 的 n_obs_steps。
-checkpoint_path: "/home/scl/work/lerobot_infer/outputs/checkpoints/act_rm75b_pick_joints_20261215_163727_672493676/checkpoints/best/pretrained_model"
+checkpoint_path: outputs/train/act_rm75b_pick_joints_20261215_163727_672493676/checkpoints/last/pretrained_model
+# 模型只使用腕相机的 1920 × 1080 JPEG，固定相机单独检查。
+image_topic: /usb_camera/wrist/image_raw/compressed
 # PyTorch 推理精度，当前使用 32 位浮点 fp32（CUDA 下也可选 fp16）。
 torch_precision: fp32
 # TensorRT 完整导出包路径（仅 tensorrt 后端必填），当前使用 PyTorch 留空即可。

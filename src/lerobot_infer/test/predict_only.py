@@ -1,4 +1,4 @@
-"""Run a bounded, prediction-only ROS check on live observations or isolated recorded inputs."""
+"""使用实时观测或隔离回放执行定长 ROS 预测测试，不启动控制节点。"""
 
 import argparse
 import json
@@ -96,10 +96,13 @@ def main():
     params["config_path"] = str(path)
     remaps = []
     if args.replay:
+        os.environ.pop("ROS_STATIC_PEERS", None)
+        os.environ.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+        os.environ.pop("ROS_AUTOMATIC_DISCOVERY_RANGE", None)
         os.environ.update(ROS_DOMAIN_ID="108", ROS_LOCALHOST_ONLY="1")
         if params["gripper_motor_id"] != 1:
             parser.error("Recorded replay requires gripper_motor_id: 1")
-        remaps = ["--ros-args", "-r", "/usb_camera/image_raw/compressed:=/replay/image",
+        remaps = ["--ros-args", "-r", params["image_topic"] + ":=/replay/image",
                   "-r", "/joint_states:=/replay/arm", "-r", "/motion_control/left_gripper_state:=/replay/grip"]
     rclpy.init(args=[])
     executor = SingleThreadedExecutor()
