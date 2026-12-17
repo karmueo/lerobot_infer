@@ -1,0 +1,6 @@
+# HandUMI 原始回合和诊断写入进程依赖。
+numpy==2.2.6
+opencv-python-headless==4.13.0.92
+pillow==13.0.0
+av==19.1.0
+pyarrow==26.0.1

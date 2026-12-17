@@ -1,26 +1,22 @@
-"""Write HandUMI raw episodes and the exact model requests in a separate process."""
+"""在独立进程写入 HandUMI 原始回合和模型请求。"""
 
 from contextlib import ExitStack
-from io import BytesIO
 import json
 from pathlib import Path
 import sys
 
 import cv2
-from handumi.dataset.jpeg import decode_jpeg_bgr
 from PIL import Image
-from record_dataset import RecordDataset
 
 from .protocol import receive
+from .record_dataset import RecordDataset
+from .record_media import decode_jpeg_bgr, read_jpeg_size
 
 
 def jpeg_size(jpeg):
-    # Validate in memory before the episode can append a Parquet row or video packet.
-    if not jpeg.startswith(b"\xff\xd8") or b"\xff\xd9" not in jpeg:
-        return None
+    """写入前完整解码 JPEG，返回宽高，损坏时返回 None 以便分段。"""
     try:
-        with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
-            width, height = image.size
+        width, height = read_jpeg_size(jpeg, "腕部相机")
         decode_jpeg_bgr(jpeg, (height, width, 3), "腕部相机")
         return width, height
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, cv2.error):

@@ -1,10 +1,9 @@
-"""Verify recording preserves valid segments and diagnostics across recoverable input errors."""
+"""验证录制分段、诊断信息和故障恢复。"""
 
 from datetime import datetime
 import fcntl
 import json
 import os
-from pathlib import Path
 import time
 
 import pytest
@@ -33,10 +32,9 @@ def test_same_second_recorders_reserve_distinct_directories(tmp_path, monkeypatc
 
 @pytest.fixture
 def recorder(tmp_path):
-    handumi = Path(os.environ.get("HANDUMI_ROOT", "/home/scl/work/handumi-sw"))
-    python = Path(os.environ.get("HANDUMI_PYTHON") or handumi / ".venv/bin/python")
-    if not python.is_file():
-        pytest.skip("HandUMI writer not installed")
+    if not os.environ.get("HANDUMI_PYTHON"):
+        pytest.importorskip("av")
+        pytest.importorskip("pyarrow")
     writer = recording.Recorder(tmp_path)
     try:
         yield writer

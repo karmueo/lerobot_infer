@@ -1,10 +1,11 @@
-"""Nonblocking transport to the HandUMI recording interpreter."""
+"""通过非阻塞队列向独立录制进程传输数据。"""
 
 from datetime import datetime
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import subprocess
+import sys
 from tempfile import mkdtemp
 from threading import Event, Thread
 
@@ -72,10 +73,9 @@ class Recorder:
             self.finished.set()
 
     def _write(self):
-        root = Path(os.environ.get("HANDUMI_ROOT", "/home/scl/work/handumi-sw"))
-        python = os.environ.get("HANDUMI_PYTHON") or root / ".venv/bin/python"
-        paths = [Path(__file__).resolve().parent.parent, root / "ros2/src/umi_record/scripts"]
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, paths)))
+        python = os.environ.get("HANDUMI_PYTHON") or sys.executable
+        # 子进程使用独立解释器，只添加本项目的 Python 包路径。
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
         try:
             with subprocess.Popen(
                 [python, "-m", "lerobot_infer.record_writer", self.path],
