@@ -27,11 +27,24 @@ services:
       context: .
       args:
         RUNTIME: ${RUNTIME:-online}
-    command: ["ros2", "launch", "lerobot_control", "lerobot_control.launch.py", "config:=/ws/src/lerobot_infer/config/act_joints.yaml", "control_config:=/ws/src/lerobot_control/config/act_joints.yaml"]
+    command:
+      - ros2
+      - launch
+      - lerobot_control
+      - lerobot_control.launch.py
+      - config:=/ws/${INFER_CONFIG:-src/lerobot_infer/config/act_joints.yaml}
+      - control_config:=/ws/${CONTROL_CONFIG:-src/lerobot_control/config/act_joints.yaml}
   predict:
     <<: *app
     profiles: [tools]
-    command: ["python3", "src/lerobot_infer/test/predict_only.py", "--config", "src/lerobot_infer/config/act_joints.yaml", "--live", "--requests", "100"]
+    command:
+      - python3
+      - src/lerobot_infer/test/predict_only.py
+      - --config
+      - /ws/${INFER_CONFIG:-src/lerobot_infer/config/act_joints.yaml}
+      - --live
+      - --requests
+      - "100"
   test:
     image: lerobot-infer:humble
     pull_policy: never

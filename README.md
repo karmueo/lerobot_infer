@@ -51,7 +51,7 @@ mkdir \
 | `-p, --parents` | 递归创建缺失的父目录 | 行为控制项 | 默认不创建父目录，启用后允许目录已存在 |
 | `目录…` | 指定一个或多个目录 | 输出目录 | 必填，示例为相对路径 |
 
-在工作区根目录的 `.env` 中按宿主机用户和依赖来源设置 [Compose 变量](compose.yaml)。[离线构建](Dockerfile)备齐缓存后可直接跳到镜像构建命令。
+首次使用时，在工作区根目录运行 `cp -n .env.example .env`，已有 `.env` 可对照[示例](.env.example)补充变量。按宿主机用户、依赖来源和模型设置 [Compose 变量](compose.yaml)。[离线构建](Dockerfile)备齐缓存后可直接跳到镜像构建命令。
 
 <a id="table-3"></a>
 
@@ -62,6 +62,22 @@ mkdir \
 | `RUNTIME` | 选择依赖来源 | 行为控制项 | 未设置时为 online，offline 需缓存 Humble 基础镜像及 .deps/runtime 下的 python、infer、record 三个目录 |
 | `HOST_UID` | 容器用户 ID | 输入值 | 默认 1000，填写宿主机用户编号 |
 | `HOST_GID` | 容器主组 ID | 输入值 | 默认 1000，填写宿主机主组编号 |
+| `INFER_CONFIG` | `infer` 和 `predict` 共用的推理配置 | 输入文件 | 默认 `src/lerobot_infer/config/act_joints.yaml` |
+| `CONTROL_CONFIG` | `infer` 的控制配置 | 输入文件 | 默认 `src/lerobot_control/config/act_joints.yaml` |
+
+两项配置均填写相对于项目根目录（`compose.yaml` 所在目录）的路径。Compose 自动添加容器内的 `/ws/` 前缀。已有 `.env` 若只填写了文件名，请补全相对路径。使用其他目录时，确保该目录已挂载到容器内对应位置。
+
+Shell 环境变量优先于 `.env`。配置变量未设置或为空时使用表中默认值。更换配置路径后重新执行 `docker compose up infer` 或 `docker compose run --rm predict`，无需重新构建镜像。
+
+以下命令仅预览启动参数，不启动容器。临时指定的路径只对当前命令生效。
+
+```bash
+docker compose config infer
+INFER_CONFIG=src/lerobot_infer/config/dp_tcp.yaml docker compose config predict
+INFER_CONFIG=src/lerobot_infer/config/dp_tcp.yaml \
+CONTROL_CONFIG=src/lerobot_control/config/dp_tcp.yaml \
+docker compose config infer
+```
 
 **仅在线构建需要导入源码。** 准备 Git、`python3-vcstool` 和仓库读取权限。若 `.deps/lerobot` 已是[清单](lerobot.repos)指定的提交，可跳过导入。重新导入前先保存本地修改。
 
@@ -175,7 +191,7 @@ docker compose run \
 | 轨迹停止 | `/rm_driver/move_stop_result` | `/rm_driver/move_stop_cmd` |
 | 保存初始位姿、回位 | `/robot_control/set_initial_pose`、`/robot_control/return_home`（Trigger 服务） | 无 |
 
-默认使用[组合启动文件](src/lerobot_control/launch/lerobot_control.launch.py)，同时启动推理和控制节点。先确认[控制模板](src/lerobot_control/config/act_joints.yaml)中 `control_enabled: false`。
+默认使用[组合启动文件](src/lerobot_control/launch/lerobot_control.launch.py)，同时启动推理和控制节点。先用 `docker compose config infer` 核对两份配置路径，确认实际选用的控制文件中 `control_enabled: false`。下文以 [ACT 控制模板](src/lerobot_control/config/act_joints.yaml)为例。
 
 ```bash
 # 在终端一启动只读会话，等待键盘指令
@@ -202,28 +218,23 @@ docker compose up \
 
 ```bash
 # 在终端一用本地控制副本启动短时闭环，等待开始指令
-docker compose run \
-  --rm \
-  infer \
-  ros2 launch \
-  lerobot_control \
-  lerobot_control.launch.py \
-  config:=/ws/src/lerobot_infer/config/act_joints.yaml \
-  control_config:=/ws/src/lerobot_control/config/act_joints.local.yaml
+INFER_CONFIG=src/lerobot_infer/config/act_joints.yaml \
+CONTROL_CONFIG=src/lerobot_control/config/act_joints.local.yaml \
+docker compose run --rm infer
 ```
 
-确认 `control_enabled=True`、`Model ready` 和反馈正常后再打开键盘。**此时按 `s` 会驱动设备。** 本次命令只覆盖当前容器的启动参数，后续默认启动仍读取原模板。
+确认 `control_enabled=True`、`Model ready` 和反馈正常后再打开键盘。**此时按 `s` 会驱动设备。** 本次命令不会修改 `.env`。建议仅在本次命令中指定启用运动的控制副本。
 
 <a id="table-11"></a>
 
-表 11 组合启动文件参数
+表 11 Compose 传给组合启动文件的参数
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | `包名` | 定位 ROS 包 | 输入值 | 必填，`lerobot_control` |
 | `启动文件` | 启动两个节点 | 输入文件 | 必填，`lerobot_control.launch.py` |
-| `config` | 指定完整推理配置 | 输入文件 | 必填，容器内 YAML 路径，仅传一次 |
-| `control_config` | 指定完整控制配置 | 输入文件 | 必填，容器内 YAML 路径，仅传一次 |
+| `config` | 指定完整推理配置 | 输入文件 | 由 `INFER_CONFIG` 生成容器内 YAML 路径 |
+| `control_config` | 指定完整控制配置 | 输入文件 | 由 `CONTROL_CONFIG` 生成容器内 YAML 路径 |
 
 <a id="table-12"></a>
 
@@ -301,7 +312,7 @@ docker compose run \
 - [表 8 一次性容器参数](#table-8)
 - [表 9 实机驱动接口](#table-9)
 - [表 10 组合启动参数](#table-10)
-- [表 11 组合启动文件参数](#table-11)
+- [表 11 Compose 传给组合启动文件的参数](#table-11)
 - [表 12 控制副本配置](#table-12)
 - [表 13 键盘启动参数](#table-13)
 - [表 14 键盘操作与服务](#table-14)
