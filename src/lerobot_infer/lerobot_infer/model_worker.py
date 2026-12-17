@@ -1,4 +1,4 @@
-"""Serve the model over the private pipes passed by the ROS process."""
+"""通过 ROS 进程提供的管道处理模型推理请求并输出运行统计。"""
 
 import argparse
 from dataclasses import fields
@@ -29,6 +29,7 @@ def prefetch_images(fd, decoder):
 
 
 def main():
+    """加载模型并处理请求，向标准输出打印结果，返回进程退出码。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("read_fd", type=int)
     parser.add_argument("write_fd", type=int)
@@ -52,6 +53,9 @@ def main():
             Thread(target=prefetch_images, args=(image_fd, model.decoder), daemon=True).start()
         send(writer, {"kind": "ready", **model.capabilities})
         generation = None
+        # 按模型进程累计成功请求数和处理耗时，排除预热和等待时间。
+        success_count = 0
+        total_ms = 0.0
         while True:
             try:
                 request, jpeg = wait_for_request(reader, pulse)
@@ -73,6 +77,16 @@ def main():
             response["model_ms"] = (perf_counter() - started) * 1000
             response["worker_finished"] = monotonic()
             send(writer, response)
+            if response["kind"] == "actions":
+                success_count += 1
+                total_ms += response["model_ms"]
+            # 一个动作序列计为一次推理。
+            avg_fps = success_count * 1000 / total_ms if total_ms else 0.0
+            print(
+                f"[推理] request_id={response['request_id']} 耗时={response['model_ms']:.2f} ms "
+                f"平均 FPS={avg_fps:.2f}",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
