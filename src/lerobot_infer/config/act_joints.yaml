@@ -52,7 +52,7 @@ inference_timeout_s: 3.0
 model_startup_timeout_s: 120.0
 
 # 是否启用回合数据录制（true/false），开启后保存观测与动作数据供离线回放分析。
-record_enabled: true
+record_enabled: false
 # 录制文件的保存父目录，使用相对路径时以启动时的工作目录为基准。
 record_dir: outputs/records
 # 是否启用各阶段耗时统计（true/false），用于分析推理与控制延迟。
