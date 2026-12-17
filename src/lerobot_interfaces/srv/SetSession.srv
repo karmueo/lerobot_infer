@@ -1,0 +1,12 @@
+# DIRECT keeps single-node clients compatible. A controller first reserves
+# a session with PREPARE, then allows prediction to advance with COMMIT.
+uint8 DIRECT=0
+uint8 PREPARE=1
+uint8 COMMIT=2
+uint64 session_id
+bool start
+string reason
+uint8 phase
+---
+bool success
+string message

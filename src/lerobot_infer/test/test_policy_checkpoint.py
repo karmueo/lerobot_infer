@@ -23,7 +23,7 @@ def test_dp_matches_lerobot(original):
 
     from lerobot_infer.tcp import EpisodeStartTCPActionSpace, _rotation, _transform, load_tool
 
-    params = load_config(os.environ["LEROBOT_DP_CONFIG"], prediction_only=True)
+    params = load_config(os.environ["LEROBOT_DP_CONFIG"])
     settings = ModelSettings.from_params(params)
     root = checkpoint_dir(Path(settings.checkpoint_path).expanduser())
     if original:

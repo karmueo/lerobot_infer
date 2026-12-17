@@ -27,9 +27,9 @@ def test_control_boundary(tmp_path, control_yaml):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(dict(params, control_enabled=True)))
     with pytest.raises(ValueError, match="control_enabled"):
-        load_config(path, prediction_only=True)
-    path.write_text(yaml.safe_dump(dict(params, control_enabled=False)))
-    assert not load_config(path, prediction_only=True)["control_enabled"]
+        load_config(path)
+    assert "velocity_scale" not in params
+    validate_execution(dict(params, device="cpu", torch_precision="fp32"))
 
 
 @pytest.mark.parametrize("change", [

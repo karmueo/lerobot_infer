@@ -54,3 +54,12 @@ def test_replay_does_not_join_episodes_or_hide_peaks():
     assert report["limited_ticks"] > 0
     assert report["velocity_fraction"]["max"] <= 0.25 + 1e-10
     assert report["reference_mae_rad"] > 0
+
+
+def test_published_actions_are_matched_only_with_their_own_session():
+    tick = dict(kind="tick", target=[0.4] * 7, sequence=1, generation=1, request_id=1, tick=0.)
+    report = summarize([dict(tick, session_id=1)])
+    assert report["command_error_rad"] is None
+    event = dict(kind="published", session_id=2, sequence=1, command=[0.15] * 7, scale=2., stamp_ns=100)
+    report = summarize([dict(tick, session_id=1), dict(tick, session_id=2, generation=2), event])
+    assert report["limited_ticks"] == 1 and report["command_error_rad"]["max"] == 0.25

@@ -2,7 +2,7 @@
 <package format="3">
   <name>lerobot_infer</name>
   <version>0.1.0</version>
-  <description>LeRobot policy inference and RM75 joint and TCP control.</description>
+  <description>LeRobot policy inference and joint prediction.</description>
   <maintainer email="scl@example.com">scl</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_python</buildtool_depend>
@@ -14,10 +14,10 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>rm_ros_interfaces</exec_depend>
+  <exec_depend>lerobot_interfaces</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
-  <exec_depend>std_srvs</exec_depend>
   <test_depend>python3-pytest</test_depend>
   <export>
     <build_type>ament_python</build_type>

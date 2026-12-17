@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from .arm_controller import limit_command
-from .config import JOINT_COUNT, JOINT_SPEEDS, PERIOD, load_config
+from .config import JOINT_COUNT, JOINT_SPEEDS, PERIOD, MODEL_DEFAULTS, PARAMETERS, load_yaml, validate_execution
 from .trajectory import ActionSchedule, StartupRetry
 
 
@@ -56,7 +56,15 @@ def observation_stats(events, results, ticks):
 
 
 def summarize(events):
-    ticks = [e for e in events if e["kind"] == "tick"]
+    sent = {(e["session_id"], e["sequence"]): e for e in events if e["kind"] == "published"}
+    ticks = []
+    for event in events:
+        if event["kind"] != "tick":
+            continue
+        command = sent.get((event.get("session_id"), event.get("sequence")))
+        if command:
+            event = dict(event, command=command["command"], scale=command["scale"], sent_ns=command["stamp_ns"])
+        ticks.append(event)
     results = [e for e in events if e["kind"] == "result" and e["status"] == "actions"]
     gaps = sum(e["kind"] == "idle" and e["reason"] == "gap" for e in events)
     report = {
@@ -84,7 +92,8 @@ def motion_stats(ticks):
     last_switch_generation = None
     for e in ticks:
         q = np.array(e["target"][:JOINT_COUNT])
-        deviations.append(float(np.abs(q - e["command"]).max()))
+        if "command" in e:
+            deviations.append(float(np.abs(q - e["command"]).max()))
         if "reference" in e:
             reference_error.append(float(np.abs(q - e["reference"][:JOINT_COUNT]).mean()))
         if previous is None or previous["generation"] != e["generation"]:
@@ -98,10 +107,14 @@ def motion_stats(ticks):
                 last_switch_generation = e["generation"]
             elif chunk_peaks and last_switch_generation == e["generation"]:
                 chunk_peaks[-1] = max(chunk_peaks[-1], delta)
-            dt = min(PERIOD, e["tick"] - previous["tick"])
-            step = np.abs(np.array(e["command"]) - previous["command"])
-            speeds.append(float((step / (np.array(JOINT_SPEEDS) * dt)).max()))
-        streak = streak + 1 if e["scale"] > 1 else 0
+            if "command" in e and "command" in previous:
+                dt = e["tick"] - previous["tick"]
+                if "sent_ns" in e and "sent_ns" in previous:
+                    dt = (e["sent_ns"] - previous["sent_ns"]) * 1e-9
+                if dt > 0:
+                    step = np.abs(np.array(e["command"]) - previous["command"])
+                    speeds.append(float((step / (np.array(JOINT_SPEEDS) * min(PERIOD, dt))).max()))
+        streak = streak + 1 if e.get("scale", 1) > 1 else 0
         longest = max(streak, longest)
         previous = e
     return {
@@ -111,7 +124,7 @@ def motion_stats(ticks):
         "all_steps_rad": percentiles(changes),
         "command_error_rad": percentiles(deviations),
         "velocity_fraction": percentiles(speeds),
-        "limited_ticks": sum(e["scale"] > 1 for e in ticks),
+        "limited_ticks": sum(e.get("scale", 1) > 1 for e in ticks),
         "longest_limited_run": longest,
         "tick_ms": percentiles([e["tick_ms"] for e in ticks if e.get("tick_ms") is not None]),
         "motion_rad": sum(changes),
@@ -150,7 +163,7 @@ def simulate(rows, params, delays):
                         previous = latest["positions"][:JOINT_COUNT]
                     dt = (tick - last) * PERIOD
                     previous, scale = limit_command(previous, sample.action[:JOINT_COUNT], dt,
-                                                    params["velocity_scale"], params["velocity_limit_mode"])
+                                                    params.get("velocity_scale", 0.25), params.get("velocity_limit_mode", "per_joint"))
                     yield {
                         "kind": "tick",
                         "tick": now,
@@ -179,7 +192,12 @@ def load(path):
 
 
 def benchmark(root, config_dir):
-    configs = {f"T{i}": load_config(config_dir / f"t{i}.yaml", prediction_only=True) for i in range(6)}
+    # Historical T0–T5 files also contain hardware settings. Only the offline
+    # simulator accepts those fields alongside model parameters.
+    legacy = dict(velocity_scale=0.25, velocity_limit_mode="per_joint", control_enabled=False,
+                  arm_command_mode="canfd", emergency_ack_timeout_s=2.0)
+    configs = {f"T{i}": load_yaml(config_dir / f"t{i}.yaml", {**PARAMETERS, **legacy},
+                                  {**MODEL_DEFAULTS, **legacy}, validate_execution) for i in range(6)}
     data = {name: load(root / f"{name}.jsonl") for name in ("T0", "T1", "T5")}
     validation = {name: load(root / f"validation_{name}.jsonl") for name in ("T1", "T5")}
     fp32, fp16 = validation["T1"], validation["T5"]

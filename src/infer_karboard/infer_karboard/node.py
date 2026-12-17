@@ -16,10 +16,10 @@ from std_srvs.srv import Trigger
 
 
 KEY_SERVICES = {
-    b"s": ("start_inference", "开始推理"),
-    b"e": ("stop_inference", "停止推理"),
+    b"s": ("start_inference", "开始推理（按控制配置决定是否下发实机）"),
+    b"e": ("stop_inference", "停止下发和推理"),
     b"b": ("emergency_stop", "紧急停止"),
-    b"c": ("clear_emergency_stop", "解除推理锁定"),
+    b"c": ("clear_emergency_stop", "解除急停锁定"),
     b"i": ("set_initial_pose", "保存初始位姿"),
     b"h": ("return_home", "先打开夹爪，再返回初始位姿（H 也可）"),
 }

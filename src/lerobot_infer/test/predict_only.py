@@ -13,7 +13,7 @@ from rclpy.parameter import Parameter
 from rm_ros_interfaces.msg import Dex1Opening
 from sensor_msgs.msg import CompressedImage, JointState
 from std_msgs.msg import Header
-from std_srvs.srv import Trigger
+from lerobot_interfaces.srv import SetSession
 
 from lerobot_infer.config import JOINT_NAMES, SYNC_SLOP_NS, load_config
 from lerobot_infer.node import InferNode
@@ -90,7 +90,7 @@ def main():
     if args.requests < 1:
         parser.error("Expected a positive request count")
     path = args.config.expanduser().resolve()
-    params = load_config(path, prediction_only=True)
+    params = load_config(path)
     if not params["record_enabled"]:
         parser.error("predict_only requires record_enabled: true")
     params["config_path"] = str(path)
@@ -106,7 +106,7 @@ def main():
     node = InferNode(parameter_overrides=[Parameter(k, value=v) for k, v in params.items()], cli_args=remaps)
     executor.add_node(node)
     try:
-        if node.control or any(hasattr(node, key) for key in ("arm", "selected_gripper", "move_stop")):
+        if any(hasattr(node, key) for key in ("arm", "selected_gripper", "move_stop")):
             raise RuntimeError("Unexpected hardware publisher")
         deadline = time.monotonic() + 130
         while not node.ready:
@@ -119,7 +119,7 @@ def main():
             if node.worker_error or time.monotonic() > deadline:
                 raise RuntimeError(node.worker_error or "No synchronized observations")
             executor.spin_once(timeout_sec=0.1)
-        result = node._start_inference(Trigger.Request(), Trigger.Response())
+        result = node._set_session(SetSession.Request(session_id=1, start=True), SetSession.Response())
         if not result.success:
             raise RuntimeError(result.message)
         deadline = time.monotonic() + args.requests * max(1.0, node.inference_timeout) + 10
@@ -136,7 +136,6 @@ def main():
     finally:
         executor.shutdown()
         node.destroy_node()
-        node.worker.close()
         rclpy.try_shutdown()
 
 

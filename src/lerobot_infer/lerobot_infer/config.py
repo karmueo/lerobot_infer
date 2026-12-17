@@ -3,7 +3,7 @@ from pathlib import Path
 
 _ROOT = "/home/scl/work/lerobot"
 
-# 旧版完整 ACT 配置没有这些字段，硬件和调度参数仍需逐项填写。
+# 旧版完整 ACT 配置没有这些字段，调度参数仍需逐项填写。
 MODEL_DEFAULTS = {
     "dp_optimize": False,
     "dp_num_inference_steps": 50,
@@ -33,16 +33,11 @@ PARAMETERS = {
     "control_frequency": 30,
     "replan_steps": 5,
     "max_execution_steps": 21,
-    "velocity_limit_mode": "per_joint",
     "worker_python": f"{_ROOT}/.venv/bin/python",
     "record_enabled": False,
     "record_dir": "outputs",
-    "control_enabled": True,
-    "arm_command_mode": "canfd",
-    "velocity_scale": 0.25,
     "inference_timeout_s": 1.0,
     "model_startup_timeout_s": 120.0,
-    "emergency_ack_timeout_s": 2.0,
 }
 
 JOINT_NAMES = tuple(f"joint{axis}" for axis in range(1, 8))
@@ -74,8 +69,12 @@ def checkpoint_dir(path: Path) -> Path:
     raise FileNotFoundError(f"No LeRobot checkpoint found at {path}")
 
 
-def load_config(path, *, prediction_only=False):
-    """Load a complete, flat config without implicit hardware defaults."""
+def load_config(path):
+    return load_yaml(path, PARAMETERS, MODEL_DEFAULTS, validate_execution)
+
+
+def load_yaml(path, parameters, defaults, validate):
+    """Read one complete flat mapping, rejecting duplicate and unknown keys."""
     import yaml
 
     path = Path(path).expanduser().resolve()
@@ -88,12 +87,12 @@ def load_config(path, *, prediction_only=False):
             params = {}
             for key, value in root.value:
                 name = loader.construct_object(key)
-                if not isinstance(name, str) or name not in PARAMETERS:
+                if not isinstance(name, str) or name not in parameters:
                     raise ValueError(f"Unknown parameter {name!r}")
                 if name in params:
                     raise ValueError(f"Duplicate parameter {name}")
                 item = loader.construct_object(value)
-                expected = type(PARAMETERS[name])
+                expected = type(parameters[name])
                 if expected is float and type(item) is int:
                     item = float(item)
                 if type(item) is not expected:
@@ -103,13 +102,11 @@ def load_config(path, *, prediction_only=False):
                 params[name] = item
         finally:
             loader.dispose()
-        params = {**MODEL_DEFAULTS, **params}
-        missing = PARAMETERS.keys() - params.keys()
+        params = {**defaults, **params}
+        missing = parameters.keys() - params.keys()
         if missing:
             raise ValueError(f"Missing parameters: {', '.join(sorted(missing))}")
-        if prediction_only and params["control_enabled"]:
-            raise ValueError("Prediction requires control_enabled: false")
-        validate_execution(params)
+        validate(params)
         return params
     except (OSError, yaml.YAMLError, ValueError, OverflowError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
@@ -125,8 +122,6 @@ def validate_dp_options(optimize, steps, device, *, train_steps=100):
 def validate_execution(params):
     if params["execution_mode"] not in ("fifo", "timestamp"):
         raise ValueError("Select execution_mode fifo/timestamp")
-    if params["velocity_limit_mode"] not in ("per_joint", "uniform"):
-        raise ValueError("Select velocity_limit_mode per_joint/uniform")
     policy = params["policy_type"]
     space = params["action_space"]
     if policy == "act" and space == "joint":
@@ -159,13 +154,9 @@ def validate_execution(params):
         raise ValueError("Timestamp scheduling requires full PyTorch chunks")
     if params["gripper_motor_id"] not in (0, 1):
         raise ValueError("gripper_motor_id must be 1 (left) or 0 (right)")
-    if params["arm_command_mode"] not in ("movej", "canfd"):
-        raise ValueError("Select arm_command_mode movej/canfd")
-    for key in ("velocity_scale", "inference_timeout_s", "emergency_ack_timeout_s", "model_startup_timeout_s"):
+    for key in ("inference_timeout_s", "model_startup_timeout_s"):
         if not math.isfinite(params[key]) or params[key] <= 0:
             raise ValueError(f"{key} must be finite and positive")
-    if params["velocity_scale"] > 1:
-        raise ValueError("velocity_scale must be in (0, 1]")
     if params["backend"] not in ("torch", "tensorrt"):
         raise ValueError("Select backend torch/tensorrt")
     for key in ("trt_precision", "torch_precision"):
@@ -173,8 +164,8 @@ def validate_execution(params):
             raise ValueError(f"{key} must be fp32 or fp16")
     device = params["device"]
     is_cuda = device == "cuda" or (device.startswith("cuda:") and device[5:].isdecimal())
-    if not is_cuda and (device != "cpu" or params["control_enabled"] or params["backend"] != "torch"):
-        raise ValueError("Select a CUDA device or use PyTorch CPU with control_enabled: false")
+    if not is_cuda and (device != "cpu" or params["backend"] != "torch"):
+        raise ValueError("Select a CUDA device or use PyTorch CPU")
     if params["torch_precision"] == "fp16" and (not is_cuda or params["backend"] != "torch"):
         raise ValueError("torch_precision fp16 requires PyTorch on CUDA")
     model_key = "checkpoint_path" if params["backend"] == "torch" else "export_path"

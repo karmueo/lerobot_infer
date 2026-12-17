@@ -90,7 +90,7 @@ def main():
     if args.config:
         if args.device or args.export_path:
             parser.error("Set device and export_path in the YAML when using --config")
-        params = load_config(args.config, prediction_only=True)
+        params = load_config(args.config)
         run(ModelSettings.from_params(params), args, python=params["worker_python"],
             expected_steps=expected_output_steps(params))
         return

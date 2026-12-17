@@ -60,7 +60,7 @@ def main():
     if not math.isfinite(args.idle_s) or args.idle_s < 0:
         parser.error("Idle time must be finite and nonnegative")
     path = args.config.expanduser().resolve()
-    params = load_config(path, prediction_only=True)
+    params = load_config(path)
     worker = Worker(params["worker_python"], ModelSettings.from_params(params))
     try:
         ready = worker.outbox.get(timeout=params["model_startup_timeout_s"])

@@ -1,6 +1,6 @@
 # infer_karboard
 
-本指南适用于 `infer_karboard` 0.1.0 和 ROS 2 Humble。在 Bash 交互终端中按键，调用 `lerobot_infer` 的推理、急停和位姿服务。键盘包依赖 `rclpy`、`std_msgs` 和 `std_srvs`。以下命令均从工作区根目录执行。见[包依赖](package.xml)和[推理包使用指南](../lerobot_infer/README.md)。
+本指南适用于 `infer_karboard` 0.1.0 和 ROS 2 Humble。在 Bash 交互终端中按键，调用 `lerobot_control` 提供的推理、急停和位姿服务。键盘包依赖 `rclpy`、`std_msgs` 和 `std_srvs`。以下命令均从工作区根目录执行。见[包依赖](package.xml)和[推理包使用指南](../lerobot_infer/README.md)。
 
 ## 1.1 构建键盘包
 
@@ -40,7 +40,7 @@ colcon build \
 
 ## 1.2 启动推理服务
 
-按推理包指南[配置模型](../lerobot_infer/README.md#3-配置推理)并[启动推理节点](../lerobot_infer/README.md#4-启动推理)。首次联调请先确认启动日志显示 `control_enabled=False`。默认配置允许实机控制，按 `s` 会驱动机械臂和夹爪。
+按推理包指南[配置模型](../lerobot_infer/README.md#3-配置推理)并[组合启动推理和控制节点](../lerobot_infer/README.md#4-启动推理)。首次联调请先确认启动日志显示 `control_enabled=False`。两份[控制配置](../lerobot_control/README.md)默认仅预测。启用实机控制后，按 `s` 会驱动机械臂和夹爪。
 
 ## 1.3 启动键盘节点并操作
 
@@ -73,17 +73,17 @@ ros2 run \
 
 节点启动后会显示中文按键清单。保持该终端获得焦点，按下表中的按键即发送请求，无需回车。每条命令结束后，终端会显示执行结果并重新打印按键清单。若提示服务未就绪，等服务就绪后重新按键。按 `Ctrl+C` 退出键盘节点。见[可执行入口](setup.py)和[键盘节点](infer_karboard/node.py)。
 
-键盘会显示 `/lerobot_infer/feedback_notice` 上的中断和恢复提示。若 T4 控制期间机械臂反馈中断，等到终端提示反馈连续稳定 0.5 秒，再确认现场并按小写 `s` 重新开始。中断期间按键不会预约启动。
+键盘会显示 `/lerobot_infer/feedback_notice` 上的中断和恢复提示。若启动或运行期间关节反馈中断、所选夹爪重连或同步观测丢失，等到终端提示反馈连续稳定 0.5 秒，再确认现场并按小写 `s` 重新开始。中断期间按键不会预约启动。
 
 表 4 按键与 ROS 2 服务
 
 | 按键 | ROS 2 服务 | 操作 | 类型 |
 | --- | --- | --- | --- |
 | `s` | `/lerobot_infer/start_inference` | 检查模型和观测后开始推理 | `std_srvs/srv/Trigger` |
-| `e` | `/lerobot_infer/stop_inference` | 停止发布推理结果。机械臂可能继续执行驱动已接受的目标 | `std_srvs/srv/Trigger` |
-| `b` | `/lerobot_infer/emergency_stop` | 停止并锁定推理。真机模式向 `/rm_driver/move_stop_cmd` 发布轨迹停止指令并等待驱动回执 | `std_srvs/srv/Trigger` |
-| `c` | `/lerobot_infer/clear_emergency_stop` | 解除推理锁定并回到待机。真机模式需已收到成功的轨迹停止回执。解除后按 `s` 重新开始推理 | `std_srvs/srv/Trigger` |
+| `e` | `/lerobot_infer/stop_inference` | 停止推理和后续下发，取消未提交的回位。已提交的回位可能仍在执行，此时返回失败 | `std_srvs/srv/Trigger` |
+| `b` | `/lerobot_infer/emergency_stop` | 立即锁定并请求停止推理。真机模式同时向 `/rm_driver/move_stop_cmd` 发布轨迹停止指令。任一侧未确认都会报告失败 | `std_srvs/srv/Trigger` |
+| `c` | `/lerobot_infer/clear_emergency_stop` | 确认推理停止、位姿操作结束后解除锁定。真机模式还需驱动成功回执。解除后按 `s` 重新开始推理 | `std_srvs/srv/Trigger` |
 | `i` | `/lerobot_infer/set_initial_pose` | 在真机待机且关节反馈有效时，将当前位置保存为初始位姿 | `std_srvs/srv/Trigger` |
-| `h` / `H` | `/lerobot_infer/return_home` | 停止推理，先发送夹爪全开指令，收到开度至少 98% 的新反馈后再回位。3 秒内未确认则取消回位。八维模型只打开 `gripper_motor_id` 指定的夹爪 | `std_srvs/srv/Trigger` |
+| `h` / `H` | `/lerobot_infer/return_home` | 停止推理，先发送夹爪全开指令，收到开度至少 98% 的新反馈后再回位。3 秒内未确认则取消回位。带夹爪策略只打开 `gripper_motor_id` 指定的夹爪 | `std_srvs/srv/Trigger` |
 
-服务的执行条件和返回值见[推理节点的服务实现](../lerobot_infer/lerobot_infer/node.py)。
+服务的执行条件和返回值见[控制节点的服务实现](../lerobot_control/lerobot_control/node.py)。

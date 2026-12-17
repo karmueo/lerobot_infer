@@ -10,7 +10,7 @@ def control_yaml(tmp_path):
     template = Path(__file__).parents[1] / "config/act_joints.yaml"
     params = yaml.safe_load(template.read_text())
     params.update(backend="torch", checkpoint_path="fake-model", export_path="",
-                  velocity_scale=0.25, record_enabled=False)
+                  record_enabled=False)
     path = tmp_path / template.name
     path.write_text(yaml.safe_dump(params))
     return path

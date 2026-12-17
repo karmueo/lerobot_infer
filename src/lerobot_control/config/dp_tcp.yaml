@@ -1,0 +1,10 @@
+# 仅在明确允许实机运动时设为 true。启动后仍需按 s。
+control_enabled: false
+# canfd 低跟随透传，movej 逐点规划。
+arm_command_mode: canfd
+# uniform 等比例缩放，per_joint 逐轴裁剪。
+velocity_limit_mode: uniform
+velocity_scale: 0.25
+# 轨迹停止回执超时与首帧后的连续断流超时（秒）。
+emergency_ack_timeout_s: 2.0
+prediction_timeout_s: 0.25

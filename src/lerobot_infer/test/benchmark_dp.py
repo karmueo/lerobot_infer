@@ -103,7 +103,7 @@ def main():
     args = parser.parse_args()
     if args.sdk_path:
         sys.path.append(str(args.sdk_path.expanduser()))
-    params = load_config(args.config, prediction_only=True)
+    params = load_config(args.config)
     settings = ModelSettings.from_params(params)
     if settings.policy_type != "diffusion" or args.windows < 1:
         parser.error("Use a DP profile and a positive window count")

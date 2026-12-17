@@ -1,6 +1,7 @@
-"""ROS gateway for status, LeRobot inference, and RM75/Dex1 control."""
+"""Synchronized observations, model scheduling and joint predictions."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from functools import partial
 import math
@@ -11,60 +12,30 @@ import time
 from geometry_msgs.msg import PoseStamped
 from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
-from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
-from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from rclpy.task import Future
+from rclpy.time import Time
+from lerobot_interfaces.msg import InferenceStatus, PredictedAction
+from lerobot_interfaces.srv import SetSession
 from rm_ros_interfaces.msg import Dex1Opening
 from sensor_msgs.msg import CompressedImage, JointState
-from std_msgs.msg import Bool, Empty as EmptyMessage, Float32, Header, String
-from std_srvs.srv import SetBool, Trigger
+from std_msgs.msg import Float32, Header, String
 
-from .arm_controller import JointActionSpace, limit_command, within_limits
+from .feedback import FeedbackRecovery, _closest_feedback, _fresh_sample, _fresh_stamp, _result, _stamp
+from .arm_controller import JointActionSpace, within_limits
 from .config import (
-    FEEDBACK_AGE, IMAGE_KEY, JOINT_COUNT, JOINT_NAMES, PARAMETERS, PERIOD,
+    IMAGE_KEY, JOINT_NAMES, PARAMETERS, PERIOD,
     SYNC_SLOP_NS, expected_output_steps, validate_execution,
 )
 from .model import ModelSettings
 from .protocol import valid_actions
-from .recording import Recorder, aligned_frame
+from .recording import Recorder
+from .action_recording import ActionRecording
 from .tcp import EpisodeStartTCPActionSpace
 from .trajectory import ActionSchedule, StartupRetry
 from .worker import Worker
-
-
-def _result(response, success, message):
-    response.success = success
-    response.message = message
-    return response
-
-
-def _stamp(message):
-    stamp = message.header.stamp
-    return stamp.sec * 1_000_000_000 + stamp.nanosec
-
-
-def _fresh_stamp(stamp, ros_now):
-    return -SYNC_SLOP_NS <= ros_now - stamp <= FEEDBACK_AGE * 1_000_000_000
-
-
-def _fresh_sample(stamp, received, now, ros_now):
-    return now - received <= FEEDBACK_AGE and _fresh_stamp(stamp, ros_now)
-
-
-def _closest_feedback(samples, image_stamp, now, ros_now, offsets=None):
-    matches = (
-        (stamp - image_stamp, value)
-        for stamp, received, value in reversed(samples)
-        if abs(stamp - image_stamp) <= SYNC_SLOP_NS and _fresh_sample(stamp, received, now, ros_now)
-    )
-    offset, value = min(matches, key=lambda match: abs(match[0]), default=(None, None))
-    if offsets is not None:
-        offsets.append(offset)
-    return value
 
 
 @dataclass(frozen=True)
@@ -75,42 +46,6 @@ class PendingAction:
     overlap_steps: int
     observation_time: float
     submitted: float
-
-
-@dataclass
-class FeedbackRecovery:
-    """Wait for a continuous stream of new, synchronized observations before rearming."""
-
-    lost_at: float
-    generation: int
-    since: float | None = None
-    last_progress: float = 0.0
-    last_stamp: int = 0
-    ready: bool = False
-
-    def update(self, now, stamp):
-        if not stamp or now - self.last_progress > 3 * PERIOD or stamp < self.last_stamp:
-            self.since = None
-            self.ready = False
-        if stamp > self.last_stamp:
-            if self.since is None:
-                self.since = now
-            self.last_progress = now
-            self.ready = now - self.since >= 0.5
-        self.last_stamp = stamp
-
-
-@dataclass
-class DriverRequest:
-    result: Future
-    deadline: float
-    upstream: Future | None = None
-    opening_feedback: Dex1Opening | None = None
-
-    def finish(self, success, message):
-        if self.result.done():
-            return
-        self.result.set_result((success, message))
 
 
 class InferNode(Node):
@@ -132,26 +67,21 @@ class InferNode(Node):
         self.clock_offset = None
         self.last_tick = None
         self.feedback_offsets = []
-        self.control = params["control_enabled"]
-        self.arm_command_mode = params["arm_command_mode"]
-        self.speed_scale = params["velocity_scale"]
         self.inference_timeout = params["inference_timeout_s"]
-        self.ack_timeout = params["emergency_ack_timeout_s"]
         startup_timeout = params["model_startup_timeout_s"]
-        # The single-thread executor serializes state transitions and publication.
-        # Waiting service callbacks yield so replies, ticks and emergency stops keep running.
-        self.service_group = ReentrantCallbackGroup()
         self.joints = deque(maxlen=16)
-        self.aggregate_gripper_states = deque(maxlen=16)
         self.selected_gripper_states = deque(maxlen=16)
         self.image = None
         self.history = deque(maxlen=0)
-        self.running = self.estopped = self.stop_confirmed = self.ack_ambiguous = False
+        self.running = False
+        self.prepare_deadline = None
+        self.session_id = self.sequence = 0
+        self.previous_prediction = None
         self.recovery = None
         self.state_dim = None
         self.worker_error = None
         self.generation = self.request_id = self.used_image_stamp = 0
-        self.pending = self.ack = self.pose_request = self.previous_command = self.previous_tick = None
+        self.pending = None
         self.actions = self.schedule.fifo
 
         sensor = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -160,67 +90,63 @@ class InferNode(Node):
         self.create_subscription(JointState, "/joint_states", self._on_joints, sensor)
         self.create_subscription(CompressedImage, "/usb_camera/image_raw/compressed", self._on_image, image_qos)
         self.create_subscription(
-            Dex1Opening, "/motion_control/gripper_feedback",
-            partial(self._on_gripper_state, self.aggregate_gripper_states), sensor,
-        )
-        self.create_subscription(
-            Dex1Opening, f"/motion_control/{self.gripper_side}_gripper_state",
-            partial(self._on_gripper_state, self.selected_gripper_states, selected_only=True), sensor,
+            Dex1Opening, f"/motion_control/{self.gripper_side}_gripper_state", self._on_gripper_state, sensor,
         )
         if self.schedule.tcp:
             self.tcp_prediction = self.create_publisher(PoseStamped, "~/predicted_tcp_pose", command)
         self.prediction = self.create_publisher(JointState, "~/predicted_joint_states", command)
         self.feedback_notice = self.create_publisher(String, "~/feedback_notice", 5)
         self.gripper_prediction = self.create_publisher(Float32, "~/predicted_gripper_opening", command)
-        if self.control:
-            try:
-                if self.arm_command_mode == "canfd":
-                    from rm_ros_interfaces.msg import Jointpos
-                    self.arm = self.create_publisher(Jointpos, "/rm_driver/movej_canfd_cmd", command)
-                else:
-                    from rm_ros_interfaces.msg import Movej
-                    self.movej_speed = max(1, round(self.speed_scale * 100))
-                    self.arm = self.create_publisher(Movej, "/rm_driver/movej_cmd", command)
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Hardware control requires rm_ros_interfaces. Source the robot_control workspace "
-                    "or select a YAML file with control_enabled: false for prediction only."
-                ) from exc
-            gripper_qos = QoSProfile(
-                depth=1, reliability=ReliabilityPolicy.RELIABLE, lifespan=Duration(seconds=FEEDBACK_AGE)
-            )
-            self.aggregate_gripper = self.create_publisher(Dex1Opening, "/motion_control/gripper_target", gripper_qos)
-            self.selected_gripper = self.create_publisher(Dex1Opening, f"/motion_control/{self.gripper_side}_gripper_command", gripper_qos)
-            self.move_stop = self.create_publisher(EmptyMessage, "/rm_driver/move_stop_cmd", command)
-            self.create_subscription(Bool, "/rm_driver/move_stop_result", self._on_move_stop_result, 10)
-            self.save_pose = self.create_client(Trigger, "/robot_control/set_initial_pose")
-            self.go_home = self.create_client(Trigger, "/robot_control/return_home")
-
-        for service_type, name, callback in (
-            (Trigger, "start_inference", self._start_inference),
-            (Trigger, "stop_inference", self._stop_inference),
-            (Trigger, "emergency_stop", self._emergency_stop),
-            (Trigger, "clear_emergency_stop", self._clear_emergency_stop),
-            (Trigger, "set_initial_pose", self._set_initial_pose),
-            (Trigger, "return_home", self._return_home),
-            (SetBool, "set_gripper_open", self._set_gripper_open),
-        ):
-            self.create_service(service_type, f"~/{name}", callback, callback_group=self.service_group)
+        self.predicted_action = self.create_publisher(PredictedAction, "~/predicted_action", command)
+        self.status = self.create_publisher(InferenceStatus, "~/status", command)
+        self.create_service(SetSession, "~/set_session", self._set_session)
+        self.create_timer(0.1, self._publish_status, clock=Clock(clock_type=ClockType.STEADY_TIME))
         settings = ModelSettings.from_params(params)
         self.adapter = settings.adapter
-        self.worker = worker_factory(params["worker_python"], settings)
+        self._new_worker = partial(worker_factory, params["worker_python"], settings)
+        self.worker = self._new_worker()
+        self._reaper = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-close")
+        self._closing = None
         self.record_settings = asdict(settings)
         self.recorder = Recorder(params["record_dir"]) if params["record_enabled"] else None
-        self.record_image = None
-        self.record_opening_subscription = None
-        self.record_commands = deque(maxlen=16)
-        self.record_openings = deque(maxlen=16)
+        self.recording = ActionRecording(self) if self.recorder else None
         self.record_error_reported = False
         if self.recorder and self.recorder.path is not None:
             self.get_logger().info(f"Recording directory: {self.recorder.path}")
         self.startup_deadline = time.monotonic() + startup_timeout
         self.create_timer(PERIOD, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
-        self.get_logger().info(f"Waiting for {settings.backend} model. Hardware control: {self.control}")
+        self.get_logger().info(f"Waiting for {settings.backend} model.")
+
+    def _publish_status(self):
+        if self.context.ok():
+            self.status.publish(InferenceStatus(
+                stamp=self.get_clock().now().to_msg(), session_id=self.session_id,
+                running=self.running, ready=self.ready, tcp=self.schedule.tcp,
+                prepared=self.prepare_deadline is not None, fifo=not self.schedule.timestamp,
+                feedback_lost=self.recovery is not None and not self.recovery.ready,
+                uses_gripper=self.uses_gripper, gripper_motor_id=self.params["gripper_motor_id"],
+                cpu=self.params["device"] == "cpu", inference_timeout_s=self.inference_timeout,
+            ))
+
+    def _set_session(self, request, response):
+        if not request.session_id:
+            return _result(response, False, "会话 ID 必须非零。")
+        if not request.start:
+            if request.session_id != self.session_id:
+                return _result(response, False, "会话 ID 不匹配。")
+            if self.running or self.prepare_deadline is not None:
+                self._stop_run(request.reason or "stopped")
+            return _result(response, True, "已停止推理。")
+
+        if request.phase == request.COMMIT:
+            if (request.session_id != self.session_id or self.prepare_deadline is None
+                    or time.monotonic() >= self.prepare_deadline):
+                return _result(response, False, "会话未准备、已取消或已过期。")
+        elif request.phase not in (request.DIRECT, request.PREPARE):
+            return _result(response, False, "未知的启动阶段。")
+        elif self.running or self.prepare_deadline is not None or request.session_id == self.session_id:
+            return _result(response, False, "已有会话或会话 ID 已使用。")
+        return self._start_inference(request, response)
 
     @property
     def ready(self):
@@ -236,12 +162,8 @@ class InferNode(Node):
         return self.ready and self.model_gripper
 
     @property
-    def gripper(self):
-        return self.selected_gripper if self.uses_gripper else self.aggregate_gripper
-
-    @property
     def _monitor_feedback(self):
-        return self.schedule.timestamp or (self.control and self.schedule.tcp)
+        return self.schedule.timestamp or self.schedule.tcp
 
     def _on_joints(self, msg):
         stamp = _stamp(msg)
@@ -262,17 +184,16 @@ class InferNode(Node):
                         self._reset_recovery(now)
             self.joints.append((stamp, now, [by_name[name] for name in JOINT_NAMES]))
 
-    def _on_gripper_state(self, samples, msg, *, selected_only=False):
-        if selected_only:
-            left, right = msg.left_feedback_epoch, msg.right_feedback_epoch
-            if self.gripper_side == "left" and (not left or right):
-                return
-            if self.gripper_side == "right" and (not right or left):
-                return
+    def _on_gripper_state(self, msg):
+        left, right = msg.left_feedback_epoch, msg.right_feedback_epoch
+        if self.gripper_side == "left" and (not left or right):
+            return
+        if self.gripper_side == "right" and (not right or left):
+            return
         # Align feedback to the camera using its ROS receipt time.
         stamp = self.get_clock().now().nanoseconds
         if stamp > 0 and 0.0 <= msg.opening <= 1.0 and (msg.left_feedback_epoch or msg.right_feedback_epoch):
-            samples.append((stamp, time.monotonic(), msg))
+            self.selected_gripper_states.append((stamp, time.monotonic(), msg))
 
     def _on_image(self, msg):
         stamp = _stamp(msg)
@@ -289,12 +210,11 @@ class InferNode(Node):
         if self.running and self.n_obs_steps > 1 and self.used_image_stamp:
             self._update_history(stamp, now)
         self.image = (stamp, now, msg)
-        if self.ready and self.schedule.tcp and self.params["dp_optimize"] and (self.schedule.timestamp or self.control):
+        if self.ready and self.schedule.tcp and self.params["dp_optimize"]:
             self.worker.prefetch(bytes(msg.data))
 
-        if self.recorder and self.running and self.control and not self.recorder.finished.is_set():
-            self._flush_record_image()
-            self.record_image = (stamp, bytes(msg.data))
+        if self.recording and self.running:
+            self.recording.image(stamp, msg)
 
     def _update_history(self, next_stamp, now):
         """后一帧到达时对齐前一帧，等待期间收到的反馈也可参与匹配。"""
@@ -317,26 +237,6 @@ class InferNode(Node):
         except (ValueError, RuntimeError) as exc:
             self._fault_run(f"Invalid TCP observation: {exc}")
             return None
-
-    def _record_opening(self, opening):
-        if not self.uses_gripper and 0 <= opening <= 1:
-            self.record_openings.append((self.get_clock().now().nanoseconds, opening))
-
-    def _flush_record_image(self):
-        """Align the previous camera frame after one frame of feedback has arrived."""
-        if self.record_image is None:
-            return
-        stamp, jpeg = self.record_image
-        self.record_image = None
-        now, ros_now = time.monotonic(), self.get_clock().now().nanoseconds
-        joints = _closest_feedback(self.joints, stamp, now, ros_now)
-        opening = _closest_feedback(self.selected_gripper_states, stamp, now, ros_now)
-        frame = aligned_frame(stamp, joints, opening, self.record_commands, self.record_openings,
-                              self.action_space if self.schedule.tcp else None)
-        if frame is None:
-            self.recorder.put("gap", generation=self.generation)
-        else:
-            self.recorder.put("frame", jpeg, generation=self.generation, **frame)
 
     def _observation(self, now):
         ros_now = self.get_clock().now().nanoseconds
@@ -365,18 +265,20 @@ class InferNode(Node):
 
     def _stop_run(self, reason="stopped"):
         if self.recorder and self.running:
-            self._flush_record_image()
+            if self.recording:
+                self.recording.end()
             self.recorder.put("end", generation=self.generation, reason=reason,
                               pending=self.pending.request_id if self.pending else None)
-        self.record_commands.clear()
         self.generation += 1
         self.running = False
+        self.prepare_deadline = None
         self.used_image_stamp = 0
         self.history.clear()
         self.schedule.clear()
         self.action_space.reset()
         self.last_tick = self.clock_offset = None
-        self.previous_command = self.previous_tick = None
+        self.previous_prediction = None
+        self._publish_status()
 
     def _fault_run(self, message):
         self._stop_run(message)
@@ -395,10 +297,8 @@ class InferNode(Node):
         self._stop_run(reason)
         self.joints.clear()
         self.selected_gripper_states.clear()
-        self.aggregate_gripper_states.clear()
-        self.record_openings.clear()
         self.image = None
-        detail = "机械臂反馈或指令连接异常。已停止发布目标并清空轨迹，等待反馈稳定。"
+        detail = "观测反馈异常。已停止发布目标并清空轨迹，等待反馈稳定。"
         self.get_logger().warning(f"{reason}。{detail}")
         self.feedback_notice.publish(String(data=detail))
 
@@ -410,28 +310,21 @@ class InferNode(Node):
     def _check_recovery(self, now):
         recovery = self.recovery
         was_ready = recovery.ready
-        connected = not self.control or (
-            self.arm.get_subscription_count() and (not self.uses_gripper or self.gripper.get_subscription_count())
-        )
-        observation = self._observation(now) if connected and self._joint_stream_fresh(now) else None
+        observation = self._observation(now) if self._joint_stream_fresh(now) else None
         if observation is None:
             self._reset_recovery(now)
             return False
         recovery.update(now, min(observation[0], self.joints[-1][0]))
         if recovery.ready and not was_ready:
             elapsed = now - recovery.lost_at
-            detail = f"反馈已连续稳定 0.5 秒，距中断 {elapsed:.2f} 秒。当前待机，确认后按 s 重新推理。"
+            detail = f"观测反馈已连续稳定 0.5 秒，距中断 {elapsed:.2f} 秒。"
             self.get_logger().info(detail)
-            self.feedback_notice.publish(String(data=detail))
+            self._publish_status()
             if self.recorder:
                 self.recorder.put("feedback_restored", elapsed_s=elapsed, generation=recovery.generation)
         return recovery.ready
 
-    def _start_inference(self, _request, response):
-        if self.estopped or self.pose_request:
-            return _result(response, False, "推理已锁定或正在执行位姿操作。")
-        if self.running:
-            return _result(response, True, "推理正在运行。")
+    def _start_inference(self, request, response):
         if self.worker_error:
             return _result(response, False, f"模型运行失败。错误详情：{self.worker_error}")
         if not self.ready or self.pending:
@@ -441,220 +334,60 @@ class InferNode(Node):
             return _result(response, False, "等待反馈连续稳定 0.5 秒，恢复后请重新按 s。")
         if self._monitor_feedback and not self._joint_stream_fresh(now):
             return _result(response, False, "等待最新的 RM75 关节反馈。")
-        if self.control and not self.arm.get_subscription_count():
-            return _result(response, False, "RM75 驱动的运动指令订阅端未就绪。")
-        if self.control and self.uses_gripper and not self.gripper.get_subscription_count():
-            return _result(response, False, f"Dex1 夹爪 ID {self.params['gripper_motor_id']} 指令订阅端未就绪。")
         if self._observation(time.monotonic()) is None:
             if self.uses_gripper:
                 return _result(response, False, "正在等待最新且时间同步的关节、夹爪开度和右腕相机 JPEG 图像。")
             return _result(response, False, "正在等待最新且时间同步的关节反馈和右腕相机 JPEG 图像。")
-        self._stop_run()
+        self.session_id = request.session_id
+        if request.phase == request.PREPARE:
+            # Only COMMIT may capture the episode origin or consume FIFO samples.
+            self.prepare_deadline = now + 2.0
+            self._publish_status()
+            return _result(response, True, "会话已准备。")
+        self.prepare_deadline = None
+        self.generation += 1
         self.recovery = None
         self.completed_requests = 0
+        self.sequence = 0
         self.running = True
+        self._publish_status()
         if self.recorder:
             self.recorder.put("start", generation=self.generation, settings=self.record_settings,
                               config_path=self.config_path,
                               state_dim=self.state_dim, action_dim=self.action_dim, n_obs_steps=self.n_obs_steps,
-                              control=self.control, arm_mode=self.arm_command_mode,
-                              params={**self.params, **self.record_settings})
-        if not self.control:
-            return _result(response, True, "已开始推理，仅发布预测。")
-        devices = "RM75"
-        if self.uses_gripper:
-            devices += f" 和 Dex1 ID {self.params['gripper_motor_id']}"
-        return _result(response, True, f"已开始推理，将向 {devices} 下发运动目标。")
+                              session_id=self.session_id, params={**self.params, **self.record_settings})
+        return _result(response, True, "已开始推理。")
 
-    def _stop_inference(self, _request, response):
-        self._stop_run()
-        return _result(response, True, "已停止发布推理指令。")
-
-    async def _emergency_stop(self, _request, response):
-        self._stop_run("emergency_stop")
-        self.estopped = True
-        if not self.control:
-            return _result(response, True, "已停止并锁定本地推理。")
-        if self.pose_request:
-            self.pose_request.finish(False, "位姿操作已被紧急停止请求中断。")
-        if self.ack:
-            return _result(response, *(await self.ack.result))
-        self.stop_confirmed = False
-        self.move_stop.publish(EmptyMessage())
-        # Bool results carry no request ID, so late replies cannot confirm a retry.
-        if self.ack_ambiguous:
-            return _result(response, False, "已重发轨迹停止指令。请核对控制器状态后重启推理节点。")
-        request = DriverRequest(Future(), time.monotonic() + self.ack_timeout)
-        self.ack = request
-        return _result(response, *(await request.result))
-
-    def _clear_emergency_stop(self, _request, response):
-        if not self.estopped:
-            return _result(response, True, "推理未处于紧急停止锁定状态。")
-        if self.ack or self.pose_request:
-            return _result(response, False, "正在等待控制器操作结束，推理保持锁定。")
-        if self.ack_ambiguous:
-            return _result(response, False, "请核对控制器状态后重启推理节点。")
-        if self.control and not self.stop_confirmed:
-            return _result(response, False, "请先确认驱动已成功执行轨迹停止。")
-        self.estopped = self.stop_confirmed = False
-        return _result(response, True, "已解除推理锁定，当前处于待机状态。")
-
-    def _on_move_stop_result(self, message):
-        request = self.ack
-        if request is None:
-            return
-        if time.monotonic() >= request.deadline:
-            self._expire_move_stop()
-            return
-        self.ack = None
-        self.stop_confirmed = message.data
-        detail = "驱动已确认轨迹停止，推理保持锁定。" if message.data else "驱动执行轨迹停止失败，推理保持锁定。"
-        request.finish(message.data, detail)
-
-    def _expire_move_stop(self):
-        request, self.ack = self.ack, None
-        self.ack_ambiguous = True
-        request.finish(False, "等待轨迹停止回执超时，推理保持锁定。")
-
-    async def _set_initial_pose(self, _request, response):
-        if not self.control or self.running or self.estopped or self.pose_request:
-            return _result(response, False, "保存初始位姿需要启用真机控制，并处于待机状态。")
-        success, detail = await self._driver_pose(self.save_pose, 5.0)
-        return _result(response, success, "已保存当前关节角为初始位姿。" if success else detail)
-
-    async def _return_home(self, _request, response):
-        if not self.control or self.estopped or self.pose_request:
-            return _result(response, False, "返回初始位姿需要启用真机控制、解除推理锁定并等待其他位姿操作结束。")
-        self._stop_run("return_home")
-        error = self._pose_error(self.go_home)
-        if error:
-            return _result(response, False, error)
-        if not self.ready:
-            return _result(response, False, "模型输入维度未就绪，无法确定夹爪控制范围。")
-        if not self.gripper.get_subscription_count():
-            return _result(response, False, "Dex1 夹爪指令订阅端未就绪，未回位。")
-        feedback = self._fresh_gripper_feedback()
-        if feedback is None:
-            return _result(response, False, "Dex1 夹爪反馈已过期，未回位。")
-        try:
-            self._send_gripper_target(1.0, feedback)
-        except Exception as exc:
-            return _result(response, False, f"发送夹爪全开指令失败，未回位。错误详情：{exc}")
-
-        request = DriverRequest(Future(), time.monotonic() + 3.0, opening_feedback=feedback)
-        self.pose_request = request
-        success, detail = await request.result
-        return _result(response, success, "夹爪已打开，机械臂已返回初始位姿。" if success else detail)
-
-    def _pose_error(self, client):
-        if self.recovery and not self._check_recovery(time.monotonic()):
-            return "机械臂反馈尚未稳定。"
-        if not client.service_is_ready():
-            return "控制器的位姿服务未就绪。"
-        if self._latest_joints(time.monotonic()) is None:
-            return "正在等待最新的关节反馈。"
-        return None
-
-    async def _driver_pose(self, client, timeout):
-        error = self._pose_error(client)
-        if error:
-            return False, error
-        upstream = client.call_async(Trigger.Request())
-        request = DriverRequest(Future(), time.monotonic() + timeout, upstream=upstream)
-        self.pose_request = request
-        return await request.result
-
-    def _poll_gripper_open(self, request, now):
-        initial = request.opening_feedback
-        feedback = self._fresh_gripper_feedback()
-        if request.result.done() or self.estopped:
-            error = "回位已被紧急停止请求中断。"
-        elif now >= request.deadline:
-            error = "等待夹爪全开超时，未回位。"
-        elif feedback is None or (feedback.left_feedback_epoch, feedback.right_feedback_epoch) != (
-            initial.left_feedback_epoch, initial.right_feedback_epoch
-        ):
-            error = "夹爪反馈中断或设备已重新连接，未回位。"
-        elif feedback is initial or feedback.opening < 0.98:
-            return
-        else:
-            error = self._pose_error(self.go_home)
-            if not error:
-                try:
-                    request.upstream = self.go_home.call_async(Trigger.Request())
-                except Exception as exc:
-                    error = f"调用回位服务失败。错误详情：{exc}"
-                else:
-                    request.opening_feedback = None
-                    request.deadline = now + 125.0
-                    return
-        self.pose_request = None
-        request.finish(False, error)
-
-    def _set_gripper_open(self, request, response):
-        if not self.control or self.estopped or self.pose_request:
-            return _result(response, False, "Gripper control is disabled")
-        if not self.ready:
-            return _result(response, False, "模型输入维度未就绪，无法确定夹爪控制范围。")
-        if self.recovery and not self._check_recovery(time.monotonic()):
-            return _result(response, False, "机械臂反馈尚未稳定。")
-        if self.running and self.uses_gripper:
-            return _result(response, False, "Gripper is controlled by the running policy")
-        if not self.gripper.get_subscription_count():
-            return _result(response, False, "Dex1 command subscriber is unavailable")
-        feedback = self._fresh_gripper_feedback()
-        if feedback is None:
-            return _result(response, False, "Dex1 feedback is unavailable or stale")
-        self._send_gripper_target(1.0 if request.data else 0.0, feedback)
-        return _result(response, True, "Gripper target sent")
-
-    def _fresh_gripper_feedback(self):
-        samples = self.selected_gripper_states if self.uses_gripper else self.aggregate_gripper_states
-        if samples:
-            stamp, received, feedback = samples[-1]
-            if _fresh_sample(stamp, received, time.monotonic(), self.get_clock().now().nanoseconds):
-                return feedback
-        return None
-
-    def _send_gripper_target(self, opening, feedback):
-        self.gripper.publish(Dex1Opening(
-            opening=opening, left_feedback_epoch=feedback.left_feedback_epoch,
-            right_feedback_epoch=feedback.right_feedback_epoch,
-        ))
-        if self.recorder:
-            self._record_opening(opening)
-
-    def _poll_driver(self, now):
-        if self.ack and now >= self.ack.deadline:
-            self._expire_move_stop()
-        request = self.pose_request
-        if request is None:
-            return
-        if request.opening_feedback is not None:
-            self._poll_gripper_open(request, now)
-            return
-        if request.upstream.done():
-            self.pose_request = None
-            if now >= request.deadline:
-                request.finish(False, "等待控制器位姿服务超时。")
-                return
-            try:
-                upstream = request.upstream.result()
-            except Exception as exc:
-                request.finish(False, f"调用控制器位姿服务失败。错误详情：{exc}")
-            else:
-                request.finish(upstream.success, f"控制器返回：{upstream.message}" if upstream.message else "")
-        elif now >= request.deadline:
-            # The caller gets a timeout, but the arm may still be moving.
-            request.finish(False, "等待控制器位姿服务超时，仍在等待控制器结束操作。")
+    def _restart_stalled_worker(self):
+        # Stop publishing before any potentially blocking subprocess teardown.
+        self.state_dim = None
+        self._fault_run("LeRobot inference timed out, restarting worker")
+        self.pending = None
+        self._closing = self._reaper.submit(self.worker.close)
 
     def _poll_worker(self, now):
+        if self._closing is not None:
+            if not self._closing.done():
+                return
+            closing, self._closing = self._closing, None
+            self.worker = None
+            try:
+                closing.result()
+                self.worker = self._new_worker()
+                self.startup_deadline = time.monotonic() + self.params["model_startup_timeout_s"]
+            except Exception as exc:
+                self._worker_failed(f"Worker restart failed: {exc}")
+            return
+        if self.worker is None:
+            return
         try:
             message = self.worker.outbox.get_nowait()
         except Empty:
             if not self.worker_error and self.worker.process.poll() is not None:
                 self._worker_failed("Model process exited")
+            elif self.pending and now >= self.pending.deadline:
+                # A normal stop still drains a late reply until the original deadline.
+                self._restart_stalled_worker()
             elif not self.ready and not self.worker_error and now >= self.startup_deadline:
                 self._worker_failed("Model startup timed out")
             return
@@ -696,16 +429,11 @@ class InferNode(Node):
         if message.get("model_path"):
             key = "checkpoint_path" if self.record_settings["backend"] == "torch" else "export_path"
             self.record_settings[key] = message["model_path"]
-        if self.recorder and self.control and not self.uses_gripper:
-            self.record_opening_subscription = self.create_subscription(
-                Float32, "/motion_control/gripper_command", lambda msg: self._record_opening(msg.data), 10
-            )
+        self._publish_status()
         self.get_logger().info(
             f"Model ready ({self.output_steps} × {self.state_dim}), n_obs_steps={n_obs_steps}, "
             f"parameters={dict(self.params, **self.record_settings)}"
         )
-        if self.control:
-            self.get_logger().warning("实机控制已启用，当前待机。收到开始推理请求后将下发运动目标。")
 
     def _on_worker_result(self, message, now):
         pending, self.pending = self.pending, None
@@ -759,30 +487,20 @@ class InferNode(Node):
         if self.recorder and self.recorder.error and not self.record_error_reported:
             self.get_logger().error(f"Recording failed in generation {self.generation}: {self.recorder.error}")
             self.record_error_reported = True
-        self._poll_driver(now)
         if self.running and self._monitor_feedback:
             if not self._joint_stream_fresh(now):
                 self._lost_feedback(now, "RM75 joint feedback stale or invalid")
-            elif self.control and not self.arm.get_subscription_count():
-                self._lost_feedback(now, "RM75 command subscriber lost")
         self._poll_worker(now)
+        if self.prepare_deadline is not None and now >= self.prepare_deadline:
+            self._stop_run("prepare_timeout")
         if not self.running:
-            if self.recovery and self.ready and not self.estopped and not self.pending:
+            if self.recovery and self.ready and not self.pending:
                 self._check_recovery(now)
             return
         observation = self._observation(now)
         if observation is None:
             feedback = "joint, gripper or camera" if self.uses_gripper else "joint or camera"
-            self._fault_run(f"Synchronized {feedback} feedback is stale")
-            return
-        if self.pending and now >= self.pending.deadline:
-            self._fault_run("LeRobot inference timed out")
-            return
-        if self.control and not self._monitor_feedback and not self.arm.get_subscription_count():
-            self._fault_run("RM75 command subscriber lost")
-            return
-        if self.control and self.uses_gripper and not self.gripper.get_subscription_count():
-            self._fault_run("Dex1 command subscriber lost")
+            self._lost_feedback(now, f"Synchronized {feedback} feedback is stale")
             return
         stamp, image, positions = observation
         ros_now = self.get_clock().now().nanoseconds
@@ -841,65 +559,49 @@ class InferNode(Node):
         if current is None or not within_limits(current):
             self._fault_run("Current joint position exceeds RM75 limits")
             return
-        previous = self.previous_command if self.previous_command is not None else current
+        previous = self.previous_prediction if self.previous_prediction is not None else current
         try:
             target, target_tcp = self.action_space.resolve(action, previous)
         except (ValueError, RuntimeError) as exc:
             self._fault_run(str(exc))
             return
+        if not within_limits(target):
+            self._fault_run("Predicted joint position exceeds RM75 limits")
+            return
+        stamp = self.get_clock().now()
+        expires = stamp.nanoseconds + SYNC_SLOP_NS
+        if self.schedule.timestamp:
+            end = self.schedule.trajectory.end
+            if time.monotonic() > end:
+                self._fault_run("Prediction expired during postprocessing")
+                return
+            expires = min(expires, round((end + self.clock_offset) * 1e9))
+        self.sequence += 1
+        self.previous_prediction = target
+        opening = max(0.0, min(action[-1], 1.0)) if self.uses_gripper else None
+        frame = PredictedAction(
+            stamp=stamp.to_msg(), valid_until=Time(nanoseconds=expires).to_msg(),
+            session_id=self.session_id, sequence=self.sequence, joints=target,
+            uses_gripper=self.uses_gripper, gripper_motor_id=self.params["gripper_motor_id"],
+            opening=opening if opening is not None else 0.0,
+        )
+        self.predicted_action.publish(frame)
         if target_tcp is not None:
-            msg = PoseStamped(header=Header(stamp=self.get_clock().now().to_msg(), frame_id="base_link"))
+            msg = PoseStamped(header=Header(stamp=frame.stamp, frame_id="base_link"))
             pos, quat = msg.pose.position, msg.pose.orientation
             pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w = target_tcp
             self.tcp_prediction.publish(msg)
         self.prediction.publish(JointState(
-            header=Header(stamp=self.get_clock().now().to_msg()), name=list(JOINT_NAMES), position=target
+            header=Header(stamp=frame.stamp), name=list(JOINT_NAMES), position=target
         ))
-        gripper_target = None
-        if self.uses_gripper:
-            gripper_target = Float32(data=max(0.0, min(action[-1], 1.0)))
-            self.gripper_prediction.publish(gripper_target)
-        if self.control and gripper_target is not None:
-            feedback = self._fresh_gripper_feedback()
-            if feedback is None:
-                self._fault_run(f"Dex1 ID {self.params['gripper_motor_id']} feedback is stale")
-                return
-        interval = PERIOD if self.previous_tick is None else now - self.previous_tick
-        try:
-            command, scale = limit_command(previous, target, interval, self.speed_scale,
-                                           self.params["velocity_limit_mode"])
-        except ValueError as exc:
-            self._fault_run(str(exc))
-            return
-        if (self.control and self.schedule.tcp and self.schedule.timestamp
-                and time.monotonic() > self.schedule.trajectory.end):
-            self._fault_run("TCP trajectory expired during inverse kinematics")
-            return
+        if opening is not None:
+            self.gripper_prediction.publish(Float32(data=opening))
         if self.recorder:
             sample = self.active_sample
             self.recorder.put("tick", generation=self.generation, request_id=sample.request_id,
+                              session_id=self.session_id, sequence=self.sequence,
                               tick=now, tick_ms=self.tick_ms, remaining_ms=sample.remaining * 1000,
-                              raw=action, target=target if target_tcp is not None else action, target_tcp=target_tcp,
-                              command=command, current=current,
-                              scale=scale, simulated=not self.control,
-                              opening=gripper_target.data if gripper_target is not None else None)
-        self.previous_command, self.previous_tick = command, now
-        if not self.control:
-            return
-        if self.arm_command_mode == "canfd":
-            message = self.arm.msg_type(joint=command, follow=False, expand=0.0, dof=JOINT_COUNT)
-        else:
-            message = self.arm.msg_type(
-                joint=command, speed=self.movej_speed, block=False, trajectory_connect=0, dof=JOINT_COUNT
-            )
-        self.arm.publish(message)
-        if gripper_target is not None:
-            self._send_gripper_target(gripper_target.data, feedback)
-        if self.recorder:
-            stamp = self.get_clock().now().nanoseconds
-            self.record_commands.append((stamp, list(message.joint)))
-            if gripper_target is not None:
-                self.record_openings.append((stamp, gripper_target.data))
+                              raw=action, target=target, target_tcp=target_tcp, current=current, opening=opening)
 
     def destroy_node(self):
         if self.recorder:
@@ -907,6 +609,9 @@ class InferNode(Node):
             self.recorder.close()
             if self.recorder.error and not self.record_error_reported:
                 self.get_logger().error(f"Recording failed: {self.recorder.error}")
+        self._reaper.shutdown()
+        if self.worker is not None and self._closing is None:
+            self.worker.close()
         return super().destroy_node()
 
 
@@ -923,8 +628,5 @@ def main():
     finally:
         executor.shutdown()
         if node is not None:
-            try:
-                node.destroy_node()
-            finally:
-                node.worker.close()
+            node.destroy_node()
         rclpy.try_shutdown()

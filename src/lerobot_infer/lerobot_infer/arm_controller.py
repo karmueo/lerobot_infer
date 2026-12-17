@@ -1,4 +1,4 @@
-"""Joint-space velocity limiting shared by replay, prediction and control."""
+"""RM75 joint validation, offline simulation and controller velocity limits."""
 
 import math
 

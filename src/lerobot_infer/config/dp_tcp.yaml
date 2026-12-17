@@ -1,4 +1,4 @@
-# RM75B 抓取中心相对回合首帧的 DP。仅预测，按 s 开始。
+# RM75B 抓取中心相对回合首帧的 DP。仅预测，通过会话服务开始。
 # 策略可选 diffusion（扩散策略）或 act（动作分块 Transformer），须与模型和动作空间匹配。
 policy_type: diffusion
 # diffusion 仅支持 episode_start_tcp（相对回合首帧的 TCP 位姿），act 仅支持 joint（关节空间）。
@@ -9,7 +9,7 @@ robot_tcp_calibration: /home/scl/work/handumi-sw/ros2/src/umi_teleop/config/T_en
 backend: torch
 # 模型子进程使用的 Python 解释器，所在环境需安装推理依赖。
 worker_python: /home/scl/work/lerobot_infer/outputs/venv-dp/bin/python
-# cuda 使用默认显卡，cuda:N 指定可见显卡编号（从 0 开始）。cpu 仅限 torch 且关闭实机控制。
+# cuda 使用默认显卡，cuda:N 指定可见显卡编号（从 0 开始）。cpu 仅限 torch FP32。
 device: cuda:0
 # PyTorch 模型目录，包含最后一次保存的检查点的权重和配置。
 checkpoint_path: /home/scl/work/lerobot_infer/outputs/checkpoints/last/pretrained_model
@@ -44,28 +44,17 @@ execution_mode: timestamp
 prediction_steps: 8
 # 预测轨迹采样率仅支持 30 帧/秒，相邻动作间隔约 33.3 毫秒。
 trajectory_fps: 30
-# 控制循环频率仅支持 30 Hz。
+# 预测发布循环频率仅支持 30 Hz。
 control_frequency: 30
 # 请求下一段预测前的轨迹步数，取整数，须满足 1 ≤ replan_steps < max_execution_steps。
 replan_steps: 4
 # 每段轨迹最多使用 8 步，须大于 replan_steps 且不超过 prediction_steps。
 max_execution_steps: 8
 
-# false 仅预测，true 启用实机控制，按小写 s 开始后会下发运动目标。
-control_enabled: false
-# 实机关节指令模式可选 canfd（CAN FD 透传）或 movej（关节运动指令）。
-arm_command_mode: canfd
-# 超出速度上限时，uniform 等比例缩小所有关节位移，per_joint 分别限制各关节位移。
-velocity_limit_mode: uniform
-# 各关节的速度上限设为其原始上限的 25%，取值范围为 (0, 1]。
-velocity_scale: 0.25
-
 # 单次推理的等待上限，单位为秒，须为有限正数。
 inference_timeout_s: 30.0
 # 模型子进程启动后等待模型就绪的时限，单位为秒，须为有限正数。
 model_startup_timeout_s: 120.0
-# 发出急停请求后等待应答的时限，单位为秒，须为有限正数。
-emergency_ack_timeout_s: 2.0
 # true 录制回合数据以供离线分析，false 关闭录制。
 record_enabled: true
 # 录制文件的保存目录，当前使用相对路径。

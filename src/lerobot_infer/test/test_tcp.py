@@ -27,8 +27,8 @@ CONFIG = Path(__file__).parents[1] / "config/dp_tcp.yaml"
 
 
 def test_shipped_dp_profile_is_prediction_only():
-    params = load_config(CONFIG, prediction_only=True)
-    assert params["control_enabled"] is False
+    params = load_config(CONFIG)
+    assert "control_enabled" not in params
     assert params["policy_type"] == "diffusion"
     assert Path(params["checkpoint_path"]).parts[-3:] == ("checkpoints", "last", "pretrained_model")
 
@@ -37,7 +37,7 @@ def test_shipped_dp_profile_is_prediction_only():
 def preview_yaml(tmp_path):
     # 现场配置可能已开启实机和 timestamp，测试固定使用隔离的仅预测配置。
     params = yaml.safe_load(CONFIG.read_text())
-    params.update(control_enabled=False, execution_mode="fifo", dp_optimize=True)
+    params.update(execution_mode="fifo", dp_optimize=True)
     params.pop("dp_num_inference_steps", None)
     path = tmp_path / "preview.yaml"
     path.write_text(yaml.safe_dump(params))
@@ -45,7 +45,7 @@ def preview_yaml(tmp_path):
 
 
 def test_profiles_and_legacy_config(control_yaml, preview_yaml):
-    params = load_config(preview_yaml, prediction_only=True)
+    params = load_config(preview_yaml)
     assert params["policy_type"] == "diffusion" and params["prediction_steps"] == 8
     assert params["dp_optimize"] and params["dp_num_inference_steps"] == 50
     act = yaml.safe_load(control_yaml.read_text())
@@ -72,7 +72,7 @@ def test_profiles_and_legacy_config(control_yaml, preview_yaml):
         dict(arm_action_source="command"),
         dict(gripper_action_source="command"),
         dict(action_offset_steps=0),
-        dict(control_enabled=True, execution_mode="invalid"),
+        dict(execution_mode="invalid"),
         dict(max_execution_steps=9),
         dict(replan_steps=8),
         dict(prediction_steps=16),
