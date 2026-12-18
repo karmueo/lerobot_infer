@@ -126,7 +126,7 @@ docker compose run \
 
 需要连续推理时，按[组合启动步骤](../../README.md#sec-4)运行。推理节点提供 `/lerobot_infer/set_session` 服务，通过 `/lerobot_infer/status` 和 `/lerobot_infer/predicted_action` 向控制节点发布状态和动作。键盘服务由控制节点提供。
 
-可选的 [DP 配置](config/dp_tcp.yaml)使用回合首帧相对 TCP 位姿。需另备 DP 权重、`T_end_tcp.local.yaml` 标定和 [Robotic_Arm SDK](lerobot_infer/tcp.py)。组合启动时将 `config` 和 `control_config` 分别指向推理包和[控制包](../lerobot_control/config/dp_tcp.yaml)的 `config/dp_tcp.yaml`，先保持只读。
+[DP 配置](config/dp_tcp.yaml)使用回合首帧相对 TCP 位姿。镜像已内置 Robotic_Arm SDK，需另备 DP 权重和与示教一致的 `config/T_end_tcp.local.yaml`。组合启动时将 `INFER_CONFIG` 和 `CONTROL_CONFIG` 分别指向推理包和[控制包](../lerobot_control/config/dp_tcp.yaml)的 `config/dp_tcp.yaml`，先保持只读。
 
 <a id="appendix"></a>
 

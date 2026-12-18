@@ -59,7 +59,7 @@ mkdir \
 
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
-| `RUNTIME` | 选择依赖来源 | 行为控制项 | 未设置时为 online，offline 需缓存 Humble 基础镜像及 .deps/runtime 下的 python、infer、record 三个目录 |
+| `RUNTIME` | 选择依赖来源 | 行为控制项 | 未设置时为 online，offline 需缓存 Humble 基础镜像、`.deps/runtime` 下的 python、infer、record 和 `.deps/rm-sdk` |
 | `HOST_UID` | 容器用户 ID | 输入值 | 默认 1000，填写宿主机用户编号 |
 | `HOST_GID` | 容器主组 ID | 输入值 | 默认 1000，填写宿主机主组编号 |
 | `INFER_CONFIG` | `infer` 和 `predict` 共用的推理配置 | 输入文件 | 默认 `src/lerobot_infer/config/act_joints.yaml` |
@@ -77,6 +77,12 @@ INFER_CONFIG=src/lerobot_infer/config/dp_tcp.yaml docker compose config predict
 INFER_CONFIG=src/lerobot_infer/config/dp_tcp.yaml \
 CONTROL_CONFIG=src/lerobot_control/config/dp_tcp.yaml \
 docker compose config infer
+```
+
+两种构建都将 Robotic_Arm 1.1.6 安装到 ROS Python 3.10 环境。在线构建自动下载。离线构建前，在联网机器的空缓存目录中执行以下命令，将生成的整个 `.deps/rm-sdk` 目录复制到离线工作区。已有对应版本缓存可跳过。
+
+```bash
+python3 -m pip install --target .deps/rm-sdk --no-compile --no-deps --only-binary=:all: Robotic_Arm==1.1.6
 ```
 
 **仅在线构建需要导入源码。** 准备 Git、`python3-vcstool` 和仓库读取权限。若 `.deps/lerobot` 已是[清单](lerobot.repos)指定的提交，可跳过导入。重新导入前先保存本地修改。

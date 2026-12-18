@@ -10,6 +10,8 @@
 !.deps/lerobot/README.md
 !.deps/lerobot/LICENSE
 !.deps/runtime/**
+!.deps/rm-sdk/Robotic_Arm/**
+!.deps/rm-sdk/robotic_arm-*.dist-info/**
 **/__pycache__
 **/.pytest_cache
 **/*.egg-info
