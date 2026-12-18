@@ -1020,6 +1020,23 @@ def test_tcp_observation_prediction_and_restart(graph):
     assert second["start_tcp"][0] == pytest.approx(0.1)
 
 
+@pytest.mark.parametrize("graph", ["tcp_preview"], indirect=True)
+def test_tcp_uses_live_seed_and_checks_previous_target(graph, monkeypatch):
+    """验证每步从实测关节角求解，并拒绝相对上一目标跳变过大的解。"""
+    node = graph.gateway
+    assert graph.result(graph.call("start_inference")).success
+    measured = graph.positions.copy()
+    monkeypatch.setattr(node, "_latest_joints", lambda now: measured.copy())
+    # 模拟求解器的第七轴直接沿用初值，改变实测值即可区分两种初值策略。
+    node._publish_action(time.monotonic(), [0.1] + [0.] * 5 + [0.5])
+    measured[6] += 0.02
+    node._publish_action(time.monotonic(), [0.1] + [0.] * 5 + [0.5])
+    assert node.sequence == 2 and node.previous_prediction[6] == pytest.approx(measured[6])
+    # 两个目标均距实测值 0.1 rad，目标之间却相差 0.2 rad。
+    node._publish_action(time.monotonic(), [-0.1] + [0.] * 5 + [0.5])
+    assert not node.running and node.sequence == 2
+
+
 @pytest.mark.parametrize("graph", ["tcp_fifo"], indirect=True)
 def test_tcp_recording_uses_published_limited_joints(graph, monkeypatch):
     from threading import Event

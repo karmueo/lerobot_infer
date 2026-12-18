@@ -1,4 +1,4 @@
-"""RM75 joint validation, offline simulation and controller velocity limits."""
+"""校验 RM75 关节角，提供关节动作解析及离线模拟与控制共用的限速逻辑。"""
 
 import math
 
@@ -41,5 +41,6 @@ class JointActionSpace:
     def observation(self, measured):
         return {"positions": measured}
 
-    def resolve(self, action, seed):
+    def resolve(self, action, seed, *, previous=None):
+        """返回绝对关节目标和空 TCP 位姿，直接预测的关节角无需逆解初值或上一目标。"""
         return action[:JOINT_COUNT], None

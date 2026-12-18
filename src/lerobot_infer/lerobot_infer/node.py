@@ -569,13 +569,13 @@ class InferNode(Node):
                               feedback_offsets_ns=self.feedback_offsets)
 
     def _publish_action(self, now, action):
+        """以发布时的最新实测关节角求解动作，校验轨迹连续性后发布预测。"""
         current = self._latest_joints(now)
         if current is None or not within_limits(current):
             self._fault_run("Current joint position exceeds RM75 limits")
             return
-        previous = self.previous_prediction if self.previous_prediction is not None else current
         try:
-            target, target_tcp = self.action_space.resolve(action, previous)
+            target, target_tcp = self.action_space.resolve(action, current, previous=self.previous_prediction)
         except (ValueError, RuntimeError) as exc:
             self._fault_run(str(exc))
             return

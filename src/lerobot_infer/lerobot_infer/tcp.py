@@ -1,4 +1,4 @@
-"""RM75B grasp-center transforms. Poses are base_from_tool, distances in m, angles in rad."""
+"""RM75B 抓取中心位姿变换和逆解校验，基座系下距离用米、角度用弧度。"""
 
 import math
 from pathlib import Path
@@ -7,6 +7,12 @@ import numpy as np
 import yaml
 
 from .arm_controller import within_limits
+
+
+def check_joint_jump(joints, reference):
+    """检查逆解相对参考关节角的逐轴变化，任一轴超过 0.15 rad 时拒绝。"""
+    if np.max(np.abs(np.subtract(joints, reference))) > 0.15:
+        raise ValueError("RM75B IK exceeds 0.15 rad jump limit")
 
 
 def _matrix(q):
@@ -182,15 +188,22 @@ class EpisodeStartTCPActionSpace:
             raise ValueError("Missing episode-start TCP")
         return self.start @ _transform(action[:3], _rotation(action[3:6]))
 
-    def resolve(self, action, seed):
+    def resolve(self, action, seed, *, previous=None):
+        """以实测关节角为初值返回关节目标和 TCP 位姿，相对上一目标跳变过大时抛出 ValueError。"""
         pose = self.target(action)
-        return self.solve(pose, seed), pose_xyzw(pose)
+        joints = self.solve(pose, seed)
+        target_tcp = pose_xyzw(pose)
+        if previous is not None:
+            check_joint_jump(joints, previous)
+        return joints, target_tcp
 
     def solve(self, target, seed):
+        """用给定关节角求解目标 TCP，拒绝越限、跳变或正解验回失败的结果。"""
         flange = target @ self.tool_inverse
         joints = self.solver.inverse(flange, seed)
-        if not within_limits(joints) or np.max(np.abs(np.subtract(joints, seed))) > 0.15:
-            raise ValueError("RM75B IK exceeds joint limits or 0.15 rad jump limit")
+        if not within_limits(joints):
+            raise ValueError("RM75B IK exceeds joint limits")
+        check_joint_jump(joints, seed)
         # 使用与采集端相同的法兰正解验回阈值，禁止下发未通过检查的逆解。
         check = self.solver.forward(joints)
         distance = np.linalg.norm(check[:3, 3] - flange[:3, 3])
