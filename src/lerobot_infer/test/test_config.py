@@ -58,7 +58,7 @@ def test_control_boundary(control_yaml):
 
 
 @pytest.mark.parametrize("group,key,value", [
-    ("execution", "replan_steps", True), ("execution", "replan_steps", 51),
+    ("execution", "replan_steps", 4), ("execution", "max_execution_steps", 0),
     ("execution", "max_execution_steps", 51), ("runtime", "device", "bad"),
     ("observation", "image_topic", " "), ("model", "device", "cuda"),
     ("model", "torch", []), ("policy", "n_obs_steps", 2),
@@ -72,6 +72,27 @@ def test_invalid_config(control_yaml, group, key, value):
     with pytest.raises(ValueError) as error:
         load_config(control_yaml)
     assert f"{group}.{key}" in str(error.value) and str(control_yaml) in str(error.value)
+
+
+@pytest.mark.parametrize("profile", ["act_joints", "dp_tcp"])
+@pytest.mark.parametrize("mode,minimum", [("timestamp", 2), ("fifo", 1)])
+def test_execution_step_bounds(tmp_path, profile, mode, minimum):
+    """验证两种策略从 YAML 加载时按调度模式限制执行步数，保留预测步数上限。"""
+    template = Path(__file__).parents[1] / "config" / f"{profile}.yaml"
+    config = yaml.safe_load(template.read_text())
+    execution = config["execution"]
+    execution["mode"] = mode
+    maximum = execution["prediction_steps"]
+    path = tmp_path / template.name
+    for steps in (minimum - 1, maximum + 1):
+        execution["max_execution_steps"] = steps
+        path.write_text(yaml.safe_dump(config))
+        with pytest.raises(ValueError, match=r"execution\.max_execution_steps"):
+            load_config(path)
+    for steps in (minimum, maximum):
+        execution["max_execution_steps"] = steps
+        path.write_text(yaml.safe_dump(config))
+        assert load_config(path)["max_execution_steps"] == steps
 
 
 @pytest.mark.parametrize("data,field", [
@@ -107,7 +128,6 @@ def test_changes_take_effect_without_rebuild(tmp_path, monkeypatch, control_yaml
     monkeypatch.setenv("HOME", str(tmp_path))
     path = Path("custom.yaml")
     params = yaml.safe_load(control_yaml.read_text())
-    params["execution"]["replan_steps"] = 10
     for horizon in (21, 30):
         params["execution"]["max_execution_steps"] = horizon
         path.write_text(yaml.safe_dump(params))

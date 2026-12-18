@@ -20,7 +20,7 @@ from lerobot_infer.node import InferNode
 
 
 def replay(node, session):
-    """多帧策略只能按顺序回放连续观测，禁止跨重规划间隔重复同一帧。"""
+    """按顺序回放连续观测，多帧策略禁止重复提交同一帧。"""
     folder = session / "diagnostics"
     requests = [e for e in map(json.loads, (folder / "events.jsonl").read_text().splitlines())
                 if e["kind"] == "request"]
@@ -78,8 +78,10 @@ def replay(node, session):
 
 
 def main():
+    """运行定长推理，允许本次测试独立开启诊断录制。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--record", action="store_true", help="仅为本次预测开启诊断录制")
     parser.add_argument("--requests", type=int, help="Defaults to 100 live or 30 replay requests")
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--replay", type=Path)
@@ -91,6 +93,8 @@ def main():
         parser.error("Expected a positive request count")
     path = args.config.expanduser().resolve()
     params = load_config(path)
+    if args.record:
+        params["record_enabled"] = True
     if not params["record_enabled"]:
         parser.error("predict_only requires diagnostics.recording.enabled to be true")
     params["config_path"] = str(path)
@@ -106,7 +110,8 @@ def main():
                   "-r", "/joint_states:=/replay/arm", "-r", "/motion_control/left_gripper_state:=/replay/grip"]
     rclpy.init(args=[])
     executor = SingleThreadedExecutor()
-    node = InferNode(parameter_overrides=[Parameter(k, value=v) for k, v in params.items()], cli_args=remaps)
+    node = InferNode(request_limit=args.requests,
+                     parameter_overrides=[Parameter(k, value=v) for k, v in params.items()], cli_args=remaps)
     executor.add_node(node)
     try:
         if any(hasattr(node, key) for key in ("arm", "selected_gripper", "move_stop")):

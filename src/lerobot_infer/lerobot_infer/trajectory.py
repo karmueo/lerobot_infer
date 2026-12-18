@@ -1,11 +1,11 @@
-"""Monotonic-time action sampling. No ROS, model or device dependencies."""
+"""按单调时钟采样预测轨迹，独立于模型请求和 ROS 回调。"""
 
 from collections import deque
 from dataclasses import dataclass
 import math
 
 from .arm_controller import within_limits
-from .config import ACTION_STEPS, JOINT_COUNT, PERIOD, PREFETCH_STEPS
+from .config import ACTION_STEPS, JOINT_COUNT, PERIOD
 
 
 # Times are in seconds. Account for roundoff at the exact last sampling instant.
@@ -53,34 +53,26 @@ class Sample:
 
 
 class ActionSchedule:
-    """One active generation. The caller discards this buffer on every stop."""
+    """维护单个回合的可用轨迹与尚未到达首个采样点的预测。"""
 
     def __init__(self, params):
         self.timestamp = params["execution_mode"] == "timestamp"
-        self.replan = params["replan_steps"]
         self.horizon = params["max_execution_steps"]
         self.tcp = params["action_space"] == "episode_start_tcp"
         self.fifo_steps = self.horizon if self.tcp else ACTION_STEPS
-        self.prefetch = self.horizon - self.replan if self.tcp else PREFETCH_STEPS
         self.fifo = deque()
+        self.upcoming = deque()
         self.clear()
 
     def clear(self):
         self.fifo.clear()
         self.trajectory = None
-        self.ticks_until_request = 0
+        self.upcoming.clear()
         self.started = False
         self.startup_retried = False
 
-    @property
-    def due(self):
-        return self.ticks_until_request <= 0 if self.timestamp else len(self.fifo) <= self.prefetch
-
-    def requested(self):
-        self.ticks_until_request = self.replan
-        return len(self.fifo)
-
     def accept(self, request_id, observation_time, steps, overlap, now):
+        """接收预测，FIFO 跳过已排队部分，时间戳模式按首个动作时间切换。"""
         if not self.timestamp:
             self.fifo.extend((request_id, step) for step in steps[overlap:self.fifo_steps])
             return
@@ -98,20 +90,26 @@ class ActionSchedule:
             if self.startup_retried:
                 raise ValueError(f"{detail} after retry; stopped before first command")
             self.startup_retried = True
-            self.ticks_until_request = 0
             raise StartupRetry(f"{detail}; retrying once with a fresh observation")
-        if self.trajectory is not None and observation_time <= self.trajectory.observation_time:
+        latest = self.upcoming[-1] if self.upcoming else self.trajectory
+        if latest is not None and observation_time <= latest.observation_time:
             raise ValueError("Out-of-order trajectory")
-        self.trajectory = new
+        if self.trajectory is None or new.start <= now + _EPS:
+            self.upcoming.clear()
+            self.trajectory = new
+        else:
+            self.upcoming.append(new)
 
     def sample(self, now):
-        self.ticks_until_request -= 1
+        """返回当前可用的最新动作，未到首个动作时刻时继续使用有效旧轨迹。"""
         if not self.timestamp:
             if not self.fifo:
                 return None
             rid, action = self.fifo.popleft()
             self.started = True
             return Sample(rid, action, len(self.fifo) * PERIOD)
+        while self.upcoming and self.upcoming[0].start <= now + _EPS:
+            self.trajectory = self.upcoming.popleft()
         latest = self.trajectory
         if latest is None:
             return None

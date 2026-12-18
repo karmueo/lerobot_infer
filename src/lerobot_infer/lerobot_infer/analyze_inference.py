@@ -178,10 +178,10 @@ def simulate(rows, params, delays):
                     last = tick
                 elif schedule.started:
                     yield {"kind": "idle", "reason": "gap", "generation": episode}
-                if schedule.due and not pending and latest["frame"] > used:
+                if not pending and latest["frame"] > used:
                     used = latest["frame"]
                     delay = delays[(latest["request_id"] - 1) % len(delays)]
-                    pending = (tick + max(1, math.ceil(delay / (1000 * PERIOD))), latest, schedule.requested())
+                    pending = (tick + max(1, math.ceil(delay / (1000 * PERIOD))), latest, len(schedule.fifo))
             except ValueError as exc:
                 yield {"kind": "end", "generation": episode, "reason": f"{episode}/{tick}: {exc}"}
                 break
@@ -194,7 +194,7 @@ def load(path):
 def benchmark(root, config_dir):
     # Historical T0–T5 files also contain hardware settings. Only the offline
     # simulator accepts those fields alongside model parameters.
-    legacy = dict(velocity_scale=0.25, velocity_limit_mode="per_joint", control_enabled=False,
+    legacy = dict(replan_steps=5, velocity_scale=0.25, velocity_limit_mode="per_joint", control_enabled=False,
                   arm_command_mode="canfd", emergency_ack_timeout_s=2.0)
     configs = {f"T{i}": load_yaml(config_dir / f"t{i}.yaml", {**PARAMETERS, **legacy},
                                   {**MODEL_DEFAULTS, **legacy}, validate_execution) for i in range(6)}

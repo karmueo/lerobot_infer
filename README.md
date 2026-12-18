@@ -142,7 +142,7 @@ docker compose build \
 
 默认使用左夹爪（ID 1），[反馈](src/rm_ros_interfaces/msg/Dex1Opening.msg)中 `left_feedback_epoch` 应非零。右夹爪（ID 0）对应 `/motion_control/right_gripper_state`。收不到数据时检查驱动、域编号和网卡白名单。
 
-退出其他推理、控制和遥操程序。核对 [ACT 配置](src/lerobot_infer/config/act_joints.yaml)，容器工作目录为 `/ws`。
+退出其他推理、控制和遥操程序。用 `.env` 的 `INFER_CONFIG` 选择 [ACT 配置](src/lerobot_infer/config/act_joints.yaml) 或 [DP 配置](src/lerobot_infer/config/dp_tcp.yaml)。DP 还需在推理配置目录放置与示教一致的 `T_end_tcp.local.yaml`。容器工作目录为 `/ws`。
 
 推理 YAML 仅支持分层格式。已有自定义文件请按[推理配置迁移说明](src/lerobot_infer/README.md#infer-config)更新。控制 YAML 和启动参数保持原格式。
 
@@ -153,10 +153,10 @@ docker compose build \
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | `model.torch.checkpoint_path` | 加载 PyTorch 权重 | 输入目录 | 必填，指向 `outputs/train` 下含 `config.json` 和 `model.safetensors` 的 `pretrained_model` 目录 |
-| `diagnostics.recording.enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，[定长验证](src/lerobot_infer/test/predict_only.py)要求 `true` |
+| `diagnostics.recording.enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，`predict` 服务通过 `--record` 为本次测试开启录制，组合启动仍按 YAML 执行 |
 
 ```bash
-# 用实机观测完成 100 次 ACT 预测，不启动控制节点
+# ACT 和 DP 共用此命令，完成 100 次预测，不启动控制节点
 docker compose run \
   --rm \
   predict

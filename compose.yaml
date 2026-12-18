@@ -43,6 +43,7 @@ services:
       - --config
       - /ws/${INFER_CONFIG:-src/lerobot_infer/config/act_joints.yaml}
       - --live
+      - --record
       - --requests
       - "100"
   test:

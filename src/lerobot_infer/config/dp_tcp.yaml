@@ -66,9 +66,7 @@ execution:
   trajectory_fps: 30
   # 预测发布循环频率，固定为 30 Hz。
   control_frequency: 30
-  # 重规划间隔，须满足 1 ≤ replan_steps < max_execution_steps。
-  replan_steps: 4
-  # 单段轨迹最多执行步数，不得超过 prediction_steps。
+  # 单段轨迹的执行步数上限。timestamp 至少为 2，fifo 至少为 1，均不得超过 prediction_steps。
   max_execution_steps: 8
 
 # 超时设置（秒）

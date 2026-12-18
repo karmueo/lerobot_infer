@@ -23,7 +23,7 @@ from sensor_msgs.msg import CompressedImage, JointState
 from std_msgs.msg import Bool, Empty, Float32, Header, String
 from std_srvs.srv import SetBool, Trigger
 
-from lerobot_infer.config import PARAMETERS, ACTION_STEPS, CHUNK_SIZE, IMAGE_KEY, JOINT_COUNT, JOINT_NAMES, PREFETCH_STEPS
+from lerobot_infer.config import PARAMETERS, ACTION_STEPS, CHUNK_SIZE, IMAGE_KEY, JOINT_COUNT, JOINT_NAMES
 from lerobot_control.node import ControlNode
 from lerobot_control.session import ControlState
 from lerobot_control.config import PARAMETERS as CONTROL_PARAMETERS
@@ -34,7 +34,9 @@ from lerobot_infer.recording import Recorder
 
 
 class FakeWorker:
-    def __init__(self, state_dim, steps, tcp=False):
+    def __init__(self, state_dim, steps, tcp, notify):
+        """模拟模型进程，入队后通知 ROS 执行器。"""
+        self.notify = notify
         self.process = self
         self.outbox = Queue()
         self.steps = steps
@@ -42,7 +44,7 @@ class FakeWorker:
                           n_obs_steps=2 if tcp else 1, policy_type="diffusion" if tcp else "act",
                           action_space="episode_start_tcp" if tcp else "joint",
                           uses_gripper=tcp or state_dim == 8, image_keys=[IMAGE_KEY])
-        self.outbox.put(self.ready)
+        self.deliver(self.ready)
         self.requests = []
 
     def prefetch(self, jpeg):
@@ -57,8 +59,14 @@ class FakeWorker:
     def submit(self, metadata, jpeg):
         self.requests.append(metadata)
 
+    def deliver(self, message):
+        """模拟通信线程完成一次响应。"""
+        self.outbox.put(message)
+        self.notify()
+
     def reply(self, target):
-        self.outbox.put(dict(self.requests[-1], kind="actions", actions=[target] * self.steps))
+        """使用指定动作填充当前请求的预测结果。"""
+        self.deliver(dict(self.requests[-1], kind="actions", actions=[target] * self.steps))
 
 
 class RosGraph:
@@ -141,7 +149,7 @@ class RosGraph:
         tcp = self.params.get("action_space") == "episode_start_tcp"
         steps = 8 if tcp else CHUNK_SIZE
         node = InferNode(
-            worker_factory=lambda _, settings: FakeWorker(self.state_dim, steps, tcp),
+            worker_factory=lambda _, settings, notify: FakeWorker(self.state_dim, steps, tcp, notify),
             parameter_overrides=[Parameter(key, value=value) for key, value in self.params.items() if key not in CONTROL_PARAMETERS],
         )
         self.executor.add_node(node)
@@ -638,39 +646,37 @@ def test_emergency_stop_preempts_running_home(graph):
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)
-@pytest.mark.parametrize("reply_after_ticks", [2, PREFETCH_STEPS, PREFETCH_STEPS + 2])
+@pytest.mark.parametrize("reply_after_ticks", [2, 5, 7])
 def test_prefetch_skips_overlapping_actions(graph, monkeypatch, reply_after_ticks):
+    """FIFO 在提交时记录重叠长度，响应早晚不影响动作顺序。"""
     gateway = graph.gateway
     assert graph.result(graph.call("start_inference")).success
     worker = gateway.worker
     published = []
-    stamp = gateway.used_image_stamp
-    image = CompressedImage(data=b"jpeg")
-
-    def observation(_now):
-        nonlocal stamp
-        stamp += 1
-        return stamp, image, graph.positions
+    overlap = ACTION_STEPS // 2
 
     def reply(first):
+        """返回从 first 开始的可辨识动作序列。"""
         actions = [[float(i)] * JOINT_COUNT for i in range(first, first + worker.steps)]
-        worker.outbox.put(dict(worker.requests[-1], kind="actions", actions=actions))
+        worker.deliver(dict(worker.requests[-1], kind="actions", actions=actions))
+        gateway._on_worker_message()
 
-    monkeypatch.setattr(gateway, "_observation", observation)
+    # 固定最后使用的图像，直到指定数量的动作已发布才送入新帧。
+    gateway.image = (gateway.used_image_stamp, time.monotonic(), CompressedImage(data=b"jpeg"))
     monkeypatch.setattr(gateway, "_publish_action", lambda now, action: published.append(action[0]))
-    gateway._tick()
     reply(0)
-    for _ in range(ACTION_STEPS - PREFETCH_STEPS):
+    for _ in range(ACTION_STEPS - overlap):
         gateway._tick()
-    assert len(worker.requests) == 2 and len(gateway.actions) == PREFETCH_STEPS
+    gateway._on_image(CompressedImage(header=Header(stamp=gateway.get_clock().now().to_msg()), data=b"jpeg"))
+    assert gateway.pending.overlap_steps == overlap
     for _ in range(reply_after_ticks):
         gateway._tick()
     assert len(worker.requests) == 2
-    assert len(published) == ACTION_STEPS - PREFETCH_STEPS + min(reply_after_ticks, PREFETCH_STEPS)
-    reply(ACTION_STEPS - PREFETCH_STEPS)
-    for _ in range(len(gateway.actions) + ACTION_STEPS - PREFETCH_STEPS):
+    assert len(published) == ACTION_STEPS - overlap + min(reply_after_ticks, overlap)
+    reply(ACTION_STEPS - overlap)
+    for _ in range(len(gateway.actions)):
         gateway._tick()
-    assert published == list(range(2 * ACTION_STEPS - PREFETCH_STEPS))
+    assert published == list(range(2 * ACTION_STEPS - overlap))
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)
@@ -708,6 +714,10 @@ def test_stale_feedback_and_outside_limits(graph, state_dim):
     gripper_action = [0.5] if state_dim > JOINT_COUNT else []
     graph.gateway.worker.reply([5.0] * JOINT_COUNT + gripper_action)
     graph.wait(lambda: not graph.gateway.running and not graph.controller.running)
+    if graph.gateway.pending:
+        # 发布时才检测到越限，独立的推理循环可能已经发起下一次请求。
+        graph.gateway.worker.reply([0.2] * JOINT_COUNT + gripper_action)
+        graph.wait(lambda: graph.gateway.pending is None)
     assert not (graph.commands or graph.gripper)
     assert graph.result(graph.call("start_inference")).success
     graph.wait(lambda: graph.gateway.pending is not None)
@@ -736,6 +746,9 @@ def test_recording_sessions_and_late_results(graph, state_dim):
         graph.wait(lambda: node.pending is not None)
         node.worker.reply([0.4] * state_dim)
         graph.wait(lambda: node.pending is not None and node.pending.overlap_steps > 0)
+        if graph.control:
+            # 在途请求不代表已有控制回执，独立等待足够的图像与已发布动作对齐。
+            graph.wait(lambda: node.recording.last_sequence >= 4)
         stop = graph.call("emergency_stop")
         if graph.control:
             graph.wait(lambda: graph.controller.ack is not None)
@@ -822,7 +835,7 @@ def test_timestamp_prediction_diagnostics(graph, state_dim):
     assert graph.result(graph.call("start_inference")).success
     graph.wait(lambda: node.pending is not None)
     request = node.worker.requests[-1]
-    node.worker.outbox.put(dict(request, kind="actions", actions=[[0.01 * i] * state_dim for i in range(50)]))
+    node.worker.deliver(dict(request, kind="actions", actions=[[0.01 * i] * state_dim for i in range(50)]))
     graph.wait(lambda: len(graph.predictions) >= 2)
     assert graph.result(graph.call("stop_inference")).success
     assert node.schedule.trajectory is None
@@ -887,20 +900,38 @@ def test_delayed_wrist_image_matches_capture_time(graph, monkeypatch):
 
 
 @pytest.mark.parametrize("graph", [False], indirect=True)
+def test_inference_guard_and_limit_without_publish_timer(graph):
+    """关闭发布定时器仍能收发推理，定长停止时不得多发请求。"""
+    node = graph.gateway
+    for timer in node.timers:
+        timer.cancel()
+    node.request_limit = 2
+    assert node._set_session(SetSession.Request(session_id=1, start=True), SetSession.Response()).success
+    graph.wait(lambda: node.image[0] > node.used_image_stamp)
+    assert len(node.worker.requests) == 1
+    node.worker.reply([0.] * 7)
+    graph.wait(lambda: len(node.worker.requests) == 2)
+    graph.wait(lambda: node.image[0] > node.used_image_stamp)
+    node.worker.reply([0.] * 7)
+    graph.wait(lambda: node.completed_requests == 2)
+    assert not node.pending and len(node.worker.requests) == 2
+    assert not node.sequence and not graph.predictions
+
+
+@pytest.mark.parametrize("graph", [False], indirect=True)
 @pytest.mark.parametrize("state_dim", [8])
 @pytest.mark.parametrize("steps", [2, 3])
-def test_camera_history_at_replan_and_after_gap(graph, steps, monkeypatch):
-    """在独立 ROS 图上按确定的 30 Hz 时间戳驱动图像，重规划之间仍采集状态。"""
+def test_camera_history_while_busy_and_after_gap(graph, steps, monkeypatch):
+    """模型忙时持续采集历史，结果到达后直接使用最新完整窗口。"""
     from lerobot_infer import node as gateway
     from lerobot_infer.trajectory import ActionSchedule
 
     node = graph.gateway
-    node.schedule = ActionSchedule(dict(PARAMETERS, execution_mode="timestamp",
-                                        replan_steps=24, max_execution_steps=50))
+    node.schedule = ActionSchedule(dict(PARAMETERS, execution_mode="timestamp", max_execution_steps=50))
     node.params["gripper_action_source"] = "future_state"
     node.worker.steps = 50
     node.worker.outbox.put(dict(node.worker.ready, steps=50, n_obs_steps=steps))
-    node._poll_worker(time.monotonic())
+    node._on_worker_message()
     node.joints.clear()
     node.selected_gripper_states.clear()
     node.image = None
@@ -921,14 +952,14 @@ def test_camera_history_at_replan_and_after_gap(graph, steps, monkeypatch):
 
     frame(0)
     assert node._set_session(SetSession.Request(session_id=stamp, start=True), SetSession.Response()).success
-    node._tick()
     first = node.worker.requests[0]
     assert [f["stamp_ns"] for f in first["history"]] == [first["stamp_ns"]] * (steps - 1)
     for i in range(1, 25):
         frame(i)
-        if i == 8:
-            node.worker.reply([0.] * 8)
-        node._tick()
+    assert len(node.worker.requests) == 1
+    node.worker.reply([0.] * 8)
+    node._on_worker_message()
+    assert not node.sequence
     assert len(node.worker.requests) == 2
     current = node.worker.requests[-1]
     assert current["stamp_ns"] == stamp
@@ -937,18 +968,18 @@ def test_camera_history_at_replan_and_after_gap(graph, steps, monkeypatch):
         assert f["jpeg"] == bytes([i])
         assert f["positions"] == pytest.approx([i / 100] * 8)
     node.worker.reply([0.] * 8)
+    node._on_worker_message()
     frame(25, image=False)
     node._tick()
-    node.schedule.ticks_until_request = 0
+    assert node.sequence == 1
     for i in range(26, 26 + steps):
         frame(i)
-        node._tick()
         assert len(node.worker.requests) == (3 if i == 25 + steps else 2)
     assert node.worker.requests[-1]["history"][0]["jpeg"] == bytes([26])
     node._stop_run()
     assert not node.history
     node.worker.reply([0.] * 8)
-    node._tick()
+    node._on_worker_message()
     frame(26 + steps)
     assert node._set_session(SetSession.Request(session_id=stamp, start=True), SetSession.Response()).success
     node._tick()
@@ -1069,12 +1100,18 @@ def test_tcp_fifo_waits_for_refill_without_repeating_commands(graph):
     node.pending = replace(node.pending, observation_time=time.monotonic() - 0.215)
     node.worker.reply([0.] * 6 + [0.625])
     graph.wait(lambda: len(graph.commands) == 8 and len(graph.selected_gripper) == 8)
-    assert node.pending.overlap_steps == 4 and not node.schedule.fifo
+    overlap = node.pending.overlap_steps
+    assert 0 <= overlap <= 8 and not node.schedule.fifo
     until = time.monotonic() + 0.1
     graph.wait(lambda: time.monotonic() >= until)
     assert node.running and len(graph.commands) == len(graph.selected_gripper) == 8
     node.worker.reply([0.] * 6 + [0.5])
-    graph.wait(lambda: len(graph.commands) == 12 and len(graph.selected_gripper) == 12)
+    graph.wait(lambda: len(graph.commands) == 16 - overlap and len(graph.selected_gripper) == 16 - overlap)
+    if overlap == 8:
+        # 提交时队列已满，整个结果都是重叠部分，接下来的请求从空队列补齐。
+        graph.wait(lambda: node.pending is not None and node.pending.overlap_steps == 0)
+        node.worker.reply([0.] * 6 + [0.5])
+        graph.wait(lambda: len(graph.commands) == 16 and len(graph.selected_gripper) == 16)
     assert graph.selected_gripper[-1].opening == 0.5
     graph.joint_feedback = False
     graph.wait(lambda: not node.running)
@@ -1109,6 +1146,9 @@ def test_tcp_rejects_invalid_targets_before_publication(graph, failure, monkeypa
         assert node.pending is not None and not node.worker_error
     step = [0.2 if failure == "ik" else 0.] + [0.] * 5 + [0.6]
     node.worker.reply(step[:-1] if failure == "shape" else step)
+    graph.wait(lambda: not node.running)
+    if node.pending and failure in ("ik", "expired_during_ik"):
+        node.worker.reply([0.] * 7)
     graph.wait(lambda: not node.running and node.pending is None)
     if failure == "expired_during_ik":
         assert node.completed_requests == 1
@@ -1125,7 +1165,7 @@ def test_tcp_rejects_invalid_targets_before_publication(graph, failure, monkeypa
 def test_tcp_worker_mismatch_keeps_node_disarmed(graph, invalid):
     node = graph.gateway
     node.worker.outbox.put(dict(node.worker.ready, **invalid))
-    node._poll_worker(time.monotonic())
+    node._on_worker_message()
     assert node.worker_error
     assert not node.ready and not graph.result(graph.call("start_inference")).success
     assert not node.worker.requests
@@ -1196,7 +1236,7 @@ def test_disarm_complete_action(graph, error):
     elif error == "epoch":
         graph.epochs = (8, 0)
     elif error == "worker":
-        node.worker.outbox.put(dict(kind="fatal", message="worker failed"))
+        node.worker.deliver(dict(kind="fatal", message="worker failed"))
     else:
         now = node.get_clock().now().nanoseconds
         frame = PredictedAction(

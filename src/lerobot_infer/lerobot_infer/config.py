@@ -32,7 +32,6 @@ PARAMETERS = {
     "prediction_steps": 50,
     "trajectory_fps": 30,
     "control_frequency": 30,
-    "replan_steps": 5,
     "max_execution_steps": 21,
     "worker_python": "/opt/infer/bin/python",
     "record_enabled": False,
@@ -66,7 +65,6 @@ CONFIG_PATHS = {
     "prediction_steps": "execution.prediction_steps",
     "trajectory_fps": "execution.trajectory_fps",
     "control_frequency": "execution.control_frequency",
-    "replan_steps": "execution.replan_steps",
     "max_execution_steps": "execution.max_execution_steps",
     "inference_timeout_s": "timeout.inference_s",
     "model_startup_timeout_s": "timeout.model_startup_s",
@@ -81,7 +79,6 @@ STATE_DIMS = (JOINT_COUNT, JOINT_COUNT + 1)
 IMAGE_KEY = "observation.images.right_wrist"
 IMAGE_SHAPE = (3, 1080, 1920)
 ACTION_STEPS = 10
-PREFETCH_STEPS = ACTION_STEPS // 2
 CHUNK_SIZE = 50
 DP_ACTION_STEPS = 8
 PERIOD = 1 / 30
@@ -211,10 +208,10 @@ def validate_execution(params):
         raise ValueError("action.offset_steps must be 1")
     if params["trajectory_fps"] != 30 or params["control_frequency"] != 30:
         raise ValueError("execution.trajectory_fps and execution.control_frequency must be 30")
-    if not 1 <= params["replan_steps"] < params["max_execution_steps"] <= params["prediction_steps"]:
-        raise ValueError(
-            "Expected 1 <= execution.replan_steps < execution.max_execution_steps <= execution.prediction_steps"
-        )
+    # 时间戳模式的首个动作在观测后一周期生效，至少两步才有可采样的时间区间。
+    min_steps = 2 if params["execution_mode"] == "timestamp" else 1
+    if not min_steps <= params["max_execution_steps"] <= params["prediction_steps"]:
+        raise ValueError(f"Expected {min_steps} <= execution.max_execution_steps <= execution.prediction_steps")
     if params["model_warmup_steps"] < 0:
         raise ValueError("runtime.warmup_steps must be nonnegative")
     if params["execution_mode"] == "timestamp" and params["backend"] != "torch":

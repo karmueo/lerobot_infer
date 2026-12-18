@@ -1,4 +1,4 @@
-"""TCP frame, trajectory and adapter checks without ROS or a robot connection."""
+"""离线验证 TCP 坐标系、轨迹和模型适配。"""
 
 import math
 from pathlib import Path
@@ -70,7 +70,7 @@ def test_diffusion_defaults(preview_yaml):
         dict(action_offset_steps=0),
         dict(execution_mode="invalid"),
         dict(max_execution_steps=9),
-        dict(replan_steps=8),
+        dict(max_execution_steps=0),
         dict(prediction_steps=16),
         dict(policy_type="pi05"),
     ],
@@ -197,7 +197,6 @@ def test_preview_covers_all_eight_steps(preview_yaml):
     steps = [[i / 100] * 7 for i in range(8)]
     schedule.accept(1, 0, steps, 0, 5)
     for i, expected in enumerate(steps):
-        assert schedule.due == (i >= 4)
         assert schedule.sample(5 + i * PERIOD).action == expected
     assert schedule.sample(6) is None
 

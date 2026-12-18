@@ -38,7 +38,7 @@
 
 默认使用左夹爪（ID 1），[反馈](../rm_ros_interfaces/msg/Dex1Opening.msg)中 `left_feedback_epoch` 应非零。右夹爪（ID 0）对应 `/motion_control/right_gripper_state`。收不到数据时检查驱动、域编号和网卡白名单。
 
-退出其他推理、控制和遥操程序。核对 [ACT 配置](config/act_joints.yaml)，容器工作目录为 `/ws`。
+退出其他推理、控制和遥操程序。通过 `.env` 的 `INFER_CONFIG` 选择 [ACT 配置](config/act_joints.yaml) 或 [DP 配置](config/dp_tcp.yaml)，容器工作目录为 `/ws`。
 
 <a id="infer-config"></a>
 
@@ -56,10 +56,12 @@
 | `runtime` | `worker_python`、`device`、`model_warmup_steps` → `warmup_steps`、`cuda_keepalive` |
 | `observation` | `image_topic`、`robot_tcp_calibration`、`gripper_motor_id` |
 | `action` | `arm_action_source` → `arm_source`、`gripper_action_source` → `gripper_source`、`action_offset_steps` → `offset_steps` |
-| `execution` | `execution_mode` → `mode`、`prediction_steps`、`trajectory_fps`、`control_frequency`、`replan_steps`、`max_execution_steps` |
+| `execution` | `execution_mode` → `mode`、`prediction_steps`、`trajectory_fps`、`control_frequency`、`max_execution_steps` |
 | `timeout` | `inference_timeout_s` → `inference_s`、`model_startup_timeout_s` → `model_startup_s` |
 | `diagnostics.recording` | `record_enabled` → `enabled`、`record_dir` → `directory` |
 | `diagnostics.profiling` | `profiling_enabled` → `enabled` |
+
+请从已有配置删除 `execution.replan_steps`。ACT 和 DP 都在模型空闲且有新同步观测时立即提交推理。模型忙时保留最新观测及所需历史，每次最多一个在途请求。轨迹独立按 30 Hz 发布，时间戳模式在新轨迹首个动作生效前继续采样仍有效的旧轨迹，FIFO 模式跳过请求提交时已排队的重叠动作。
 
 ACT 可省略 `policy.diffusion` 和 `observation.robot_tcp_calibration`。DP 必须填写 TCP 标定路径，省略优化开关和去噪步数时分别使用 `false` 和 `50`。其余字段均须保留，包括未启用后端的路径和精度。
 
@@ -70,10 +72,10 @@ ACT 可省略 `policy.diffusion` 和 `observation.robot_tcp_calibration`。DP �
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | `model.torch.checkpoint_path` | 加载 PyTorch 权重 | 输入目录 | 必填，指向 `outputs/train` 下含 `config.json` 和 `model.safetensors` 的 `pretrained_model` 目录 |
-| `diagnostics.recording.enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，[定长验证](test/predict_only.py)要求 `true` |
+| `diagnostics.recording.enabled` | 保存会话数据 | 行为控制项 | 必填，布尔值，`predict` 服务通过 `--record` 为本次测试开启录制，组合启动仍按 YAML 执行 |
 
 ```bash
-# 用实机观测完成 100 次 ACT 预测，不启动控制节点
+# ACT 和 DP 共用此命令，完成 100 次预测，不启动控制节点
 docker compose run \
   --rm \
   predict

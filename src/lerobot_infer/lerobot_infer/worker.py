@@ -1,4 +1,4 @@
-"""Bridge Python runtimes with one in-flight request."""
+"""通过管道连接模型进程，将单个在途请求的响应交回调用方。"""
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -13,7 +13,11 @@ from .protocol import receive, send
 
 
 class Worker:
-    def __init__(self, interpreter, settings):
+    """在独立 I/O 线程中转发请求，通知回调只负责唤醒接收方。"""
+
+    def __init__(self, interpreter, settings, *, notify=None):
+        """按模型配置启动指定解释器，消息入队后可调用无参通知函数。"""
+        self.notify = notify
         self.inbox = Queue(maxsize=1)
         self.outbox = Queue()
         options = [f"--{name.replace('_', '-')}={value}" for name, value in asdict(settings).items()]
@@ -55,11 +59,18 @@ class Worker:
         self.thread = Thread(target=self._run, name="policy-worker-io", daemon=True)
         self.thread.start()
 
+    def _deliver(self, message):
+        """先将响应放入队列，再唤醒执行器，离线工具仍可直接读取队列。"""
+        self.outbox.put(message)
+        if self.notify is not None:
+            self.notify()
+
     def _run(self):
+        """转发模型就绪消息、推理结果及管道错误。"""
         try:
             with self.reader, self.writer:
                 message, _ = receive(self.reader)
-                self.outbox.put(message)
+                self._deliver(message)
                 if message["kind"] != "ready":
                     return
                 while request := self.inbox.get():
@@ -67,9 +78,9 @@ class Worker:
                     send(self.writer, metadata, jpeg)
                     response, _ = receive(self.reader)
                     response["received"] = monotonic()
-                    self.outbox.put(response)
+                    self._deliver(response)
         except (OSError, EOFError, ValueError) as exc:
-            self.outbox.put({"kind": "fatal", "message": str(exc)})
+            self._deliver({"kind": "fatal", "message": str(exc)})
 
     def prefetch(self, jpeg):
         # 仅作推测性预取。独立管道忙时跳过，完整请求始终携带原图。

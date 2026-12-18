@@ -49,8 +49,12 @@ class PendingAction:
 
 
 class InferNode(Node):
-    def __init__(self, *, worker_factory=Worker, **node_kwargs):
+    """在 ROS 执行器中串行处理观测和模型通知，独立定时发布轨迹。"""
+
+    def __init__(self, *, worker_factory=Worker, request_limit=None, **node_kwargs):
+        """创建节点及模型进程，定长测试可限制每回合的有效结果数。"""
         super().__init__("lerobot_infer", **node_kwargs)
+        self.request_limit = request_limit
         descriptor = ParameterDescriptor(read_only=True)
         params = {
             name: self.declare_parameter(name, default, descriptor).value
@@ -104,7 +108,10 @@ class InferNode(Node):
         self.create_timer(0.1, self._publish_status, clock=Clock(clock_type=ClockType.STEADY_TIME))
         settings = ModelSettings.from_params(params)
         self.adapter = settings.adapter
-        self._new_worker = partial(worker_factory, params["worker_python"], settings)
+        # 通信线程仅触发通知，所有会话、观测和轨迹状态都在执行器中访问。
+        self._worker_guard = self.create_guard_condition(self._on_worker_message)
+        self._new_worker = partial(worker_factory, params["worker_python"], settings,
+                                   notify=self._worker_guard.trigger)
         self.worker = self._new_worker()
         self._reaper = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-close")
         self._closing = None
@@ -184,6 +191,7 @@ class InferNode(Node):
                     elif self.recovery:
                         self._reset_recovery(now)
             self.joints.append((stamp, now, [by_name[name] for name in JOINT_NAMES]))
+            self._try_submit()
 
     def _on_gripper_state(self, msg):
         left, right = msg.left_feedback_epoch, msg.right_feedback_epoch
@@ -195,6 +203,7 @@ class InferNode(Node):
         stamp = self.get_clock().now().nanoseconds
         if stamp > 0 and 0.0 <= msg.opening <= 1.0 and (msg.left_feedback_epoch or msg.right_feedback_epoch):
             self.selected_gripper_states.append((stamp, time.monotonic(), msg))
+            self._try_submit()
 
     def _on_image(self, msg):
         stamp = _stamp(msg)
@@ -216,6 +225,7 @@ class InferNode(Node):
 
         if self.recording and self.running:
             self.recording.image(stamp, msg)
+        self._try_submit()
 
     def _update_history(self, next_stamp, now):
         """后一帧到达时对齐前一帧，等待期间收到的反馈也可参与匹配。"""
@@ -370,6 +380,9 @@ class InferNode(Node):
                               config_path=self.config_path,
                               state_dim=self.state_dim, action_dim=self.action_dim, n_obs_steps=self.n_obs_steps,
                               session_id=self.session_id, params={**self.params, **self.record_settings})
+        self._try_submit()
+        if not self.running:
+            return _result(response, False, "首帧观测无效，已停止推理。")
         return _result(response, True, "已开始推理。")
 
     def _restart_stalled_worker(self):
@@ -379,7 +392,8 @@ class InferNode(Node):
         self.pending = None
         self._closing = self._reaper.submit(self.worker.close)
 
-    def _poll_worker(self, now):
+    def _check_worker(self, now):
+        """定期检查模型进程退出、请求超时和异步重启，不等待模型响应。"""
         if self._closing is not None:
             if not self._closing.done():
                 return
@@ -392,18 +406,23 @@ class InferNode(Node):
             except Exception as exc:
                 self._worker_failed(f"Worker restart failed: {exc}")
             return
-        if self.worker is None:
+        if self.worker is None or not self.worker.outbox.empty():
+            return
+        if not self.worker_error and self.worker.process.poll() is not None:
+            self._worker_failed("Model process exited")
+        elif self.pending and now >= self.pending.deadline:
+            self._restart_stalled_worker()
+        elif not self.ready and not self.worker_error and now >= self.startup_deadline:
+            self._worker_failed("Model startup timed out")
+
+    def _on_worker_message(self):
+        """收到模型通知时处理结果，有更新的同步观测时立即续发请求。"""
+        if self.worker is None or self._closing is not None:
             return
         try:
             message = self.worker.outbox.get_nowait()
         except Empty:
-            if not self.worker_error and self.worker.process.poll() is not None:
-                self._worker_failed("Model process exited")
-            elif self.pending and now >= self.pending.deadline:
-                # A normal stop still drains a late reply until the original deadline.
-                self._restart_stalled_worker()
-            elif not self.ready and not self.worker_error and now >= self.startup_deadline:
-                self._worker_failed("Model startup timed out")
+            # 被替换的旧进程可能还留有一次通知。
             return
         kind = message["kind"]
         if kind == "fatal":
@@ -413,7 +432,8 @@ class InferNode(Node):
             if not self.worker_error:
                 self._on_worker_ready(message)
             return
-        self._on_worker_result(message, now)
+        self._on_worker_result(message, time.monotonic())
+        self._try_submit()
 
     def _on_worker_ready(self, message):
         n_obs_steps = message.get("n_obs_steps")
@@ -496,33 +516,37 @@ class InferNode(Node):
         self._fault_run(message)
         self.pending = None
 
-    def _tick(self):
-        now = time.monotonic()
-        if self.recorder and self.recorder.error and not self.record_error_reported:
-            self.get_logger().error(f"Recording failed in generation {self.generation}: {self.recorder.error}")
-            self.record_error_reported = True
-        if self.running and self._monitor_feedback:
-            if not self._joint_stream_fresh(now):
-                self._lost_feedback(now, "RM75 joint feedback stale or invalid")
-        self._poll_worker(now)
-        if self.prepare_deadline is not None and now >= self.prepare_deadline:
-            self._stop_run("prepare_timeout")
-        if not self.running:
-            if self.recovery and self.ready and not self.pending:
-                self._check_recovery(now)
-            return
-        observation = self._observation(now)
-        if observation is None:
-            feedback = "joint, gripper or camera" if self.uses_gripper else "joint or camera"
-            self._lost_feedback(now, f"Synchronized {feedback} feedback is stale")
-            return
-        stamp, image, positions = observation
+    def _checked_ros_time(self, now):
+        """校验 ROS 时钟与单调时钟的偏移，跳变时结束回合并返回空值。"""
         ros_now = self.get_clock().now().nanoseconds
         offset = ros_now * 1e-9 - now
         if self.clock_offset is None:
             self.clock_offset = offset
         if self._monitor_feedback and abs(offset - self.clock_offset) > SYNC_SLOP_NS * 1e-9:
             self._fault_run("ROS clock changed relative to monotonic time")
+            return None
+        return ros_now
+
+    def _tick(self):
+        """按 30 Hz 监测反馈与超时并发布轨迹，推理请求由观测和结果事件驱动。"""
+        now = time.monotonic()
+        if self.recorder and self.recorder.error and not self.record_error_reported:
+            self.get_logger().error(f"Recording failed in generation {self.generation}: {self.recorder.error}")
+            self.record_error_reported = True
+        if self.running and self._monitor_feedback and not self._joint_stream_fresh(now):
+            self._lost_feedback(now, "RM75 joint feedback stale or invalid")
+        self._check_worker(now)
+        if self.prepare_deadline is not None and now >= self.prepare_deadline:
+            self._stop_run("prepare_timeout")
+        if not self.running:
+            if self.recovery and self.ready and not self.pending:
+                self._check_recovery(now)
+            return
+        if self._observation(now) is None:
+            feedback = "joint, gripper or camera" if self.uses_gripper else "joint or camera"
+            self._lost_feedback(now, f"Synchronized {feedback} feedback is stale")
+            return
+        if self._checked_ros_time(now) is None:
             return
         self.tick_ms = None if self.last_tick is None else (now - self.last_tick) * 1000
         self.last_tick = now
@@ -536,13 +560,31 @@ class InferNode(Node):
         elif self.recorder:
             self.recorder.put("idle", generation=self.generation, tick=now, tick_ms=self.tick_ms,
                               reason="gap" if self.schedule.started else "startup")
-        if not self.running or self.pending is not None or not self.schedule.due:
+
+    def _try_submit(self):
+        """模型空闲时仅提交最新完整观测，反馈尚未到齐时等待下一次事件。"""
+        if not self.running or self.pending is not None:
             return
-        if stamp <= self.used_image_stamp:
+        if self.request_limit is not None and self.completed_requests >= self.request_limit:
+            return
+        if self.image is None or self.image[0] <= self.used_image_stamp:
             return
         # 只在回合首个请求左侧补齐。中途断帧后须等连续窗口恢复，不延长原轨迹。
         if self.used_image_stamp and len(self.history) < self.history.maxlen:
             return
+        now = time.monotonic()
+        if self._monitor_feedback and not self._joint_stream_fresh(now):
+            return
+        observation = self._observation(now)
+        if observation is None:
+            return
+        ros_now = self._checked_ros_time(now)
+        if ros_now is not None:
+            self._submit_observation(observation, now, ros_now)
+
+    def _submit_observation(self, observation, now, ros_now):
+        """将同步观测打包入队，用单调时间设置截止期限，用 ROS 时间记录图像延迟。"""
+        stamp, image, positions = observation
         frame = self._model_frame(stamp, positions)
         if frame is None:
             return
@@ -551,10 +593,12 @@ class InferNode(Node):
             first = dict(frame, jpeg=jpeg)
             self.history.extend([first] * self.history.maxlen)
         self.request_id += 1
-        age = (ros_now - stamp) * 1e-9
-        observed = stamp * 1e-9 - self.clock_offset
-        pending = PendingAction(self.request_id, self.generation, now + self.inference_timeout,
-                                self.schedule.requested(), observed, now)
+        # 提交时固定重叠步数，等待结果期间 FIFO 仍会消费动作。
+        pending = PendingAction(
+            request_id=self.request_id, generation=self.generation,
+            deadline=now + self.inference_timeout, overlap_steps=len(self.schedule.fifo),
+            observation_time=stamp * 1e-9 - self.clock_offset, submitted=now,
+        )
         self.pending = pending
         self.used_image_stamp = stamp
         metadata = dict(frame, request_id=pending.request_id, generation=pending.generation)
@@ -564,8 +608,9 @@ class InferNode(Node):
             metadata["history"] = list(self.history)
         self.worker.submit(metadata, jpeg)
         if self.recorder:
+            age = (ros_now - stamp) * 1e-9
             self.recorder.put("request", jpeg, **metadata, overlap_steps=pending.overlap_steps,
-                              submitted=now, observed=observed, age_ms=age * 1000,
+                              submitted=now, observed=pending.observation_time, age_ms=age * 1000,
                               feedback_offsets_ns=self.feedback_offsets)
 
     def _publish_action(self, now, action):
