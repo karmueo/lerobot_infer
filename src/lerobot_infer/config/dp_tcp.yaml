@@ -18,7 +18,7 @@ model:
   backend: torch
   torch:
     # PyTorch 权重目录，torch 后端必填，从 config.json 读取 n_obs_steps。
-    checkpoint_path: outputs/train/dp_tcp/checkpoints/last/pretrained_model
+    checkpoint_path: outputs/train/dp_rm75b_tcp_2026-12-16_16-35-00_572953871/checkpoints/last/pretrained_model
     # 可选 fp32 或 fp16，fp16 仅支持 CUDA 上的 PyTorch。
     precision: fp32
   tensorrt:
